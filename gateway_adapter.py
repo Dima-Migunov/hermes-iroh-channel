@@ -187,6 +187,8 @@ def _diagnostic_token(value: Any) -> str:
 
 
 def _diagnostic_stream(value: Any) -> str:
+    if not _tool_frame_debug_enabled():
+        return "-"
     if not isinstance(value, str) or not value:
         return "-"
     digest = hashlib.sha256(value.encode("utf-8", errors="replace"))
@@ -196,6 +198,8 @@ def _diagnostic_stream(value: Any) -> str:
 def _diagnostic_identifier(
     value: Any, private: tuple[Any, ...] = ()
 ) -> str:
+    if not _tool_frame_debug_enabled():
+        return "-"
     if not isinstance(value, str) or not value:
         return "-"
     if any(isinstance(item, str) and item and value == item for item in private):
@@ -351,6 +355,7 @@ class ChannelService:
         self._announced_tools: dict[str, set[str]] = {}
         self._pending_tools: dict[str, deque] = {}
         self._pending_lock = threading.Lock()
+        self._history_cache: dict[str, tuple[list, tuple, list[dict]]] = {}
 
     @classmethod
     def get(cls) -> "ChannelService":
@@ -362,11 +367,27 @@ class ChannelService:
     def reset(cls) -> None:
         cls._instance = None
 
-    def reset_tool_tracking(self, chat_id: str) -> None:
-        self._announced_tools.pop(chat_id, None)
-
     def release_tool_tracking(self, chat_id: str) -> None:
         self._announced_tools.pop(chat_id, None)
+        self._history_cache.pop(chat_id, None)
+
+    def history_tool_calls(self, chat_id: str, messages: list) -> list[dict]:
+        """Return parsed tool calls, re-parsing only when the history changed."""
+        last = messages[-1] if messages else None
+        calls = _read_field(last, "tool_calls") if last is not None else None
+        # shortcut: an in-place edit of an old message is invisible here;
+        # Hermes appends messages and fills the last message's tool_calls.
+        signature = (
+            len(messages),
+            len(calls) if isinstance(calls, (list, tuple)) else 0,
+            id(last),
+        )
+        cached = self._history_cache.get(chat_id)
+        if cached is not None and cached[0] is messages and cached[1] == signature:
+            return cached[2]
+        records = _recent_tool_calls(messages)
+        self._history_cache[chat_id] = (messages, signature, records)
+        return records
 
     def mark_tool_announced(self, chat_id: str, key: str) -> bool:
         """Return True the first time ``key`` is seen for this stream."""
@@ -456,8 +477,8 @@ class ChannelService:
             "name": name,
             "arguments": dict(arguments),
         }
-        key = _tool_call_key(record)
-        if not key:
+        content_key = _tool_call_content_key(record)
+        if not content_key:
             _debug_tool_frames(
                 "hook_capture",
                 session=_diagnostic_stream(session_id),
@@ -468,7 +489,9 @@ class ChannelService:
                 reason="invalid_call_key",
             )
             return
+        key = _tool_call_key(record)
         with self._pending_lock:
+            self._prune_pending_locked(time.monotonic() - TOOL_PENDING_TTL)
             queue = self._pending_tools.setdefault(
                 session_id, deque(maxlen=TOOL_PENDING_MAX)
             )
@@ -484,6 +507,7 @@ class ChannelService:
                 )
                 return
             record["key"] = key
+            record["content_key"] = content_key
             record["ts"] = time.monotonic()
             queue.append(record)
         _debug_tool_frames(
@@ -496,11 +520,22 @@ class ChannelService:
             reason="stored",
         )
 
+    def _prune_pending_locked(self, cutoff: float) -> None:
+        """Drop whole queues whose newest call is older than ``cutoff``."""
+        stale = [
+            session_id
+            for session_id, queue in self._pending_tools.items()
+            if not queue or queue[-1].get("ts", 0.0) < cutoff
+        ]
+        for session_id in stale:
+            self._pending_tools.pop(session_id, None)
+
     def pending_tool_calls(self, session_id: str) -> list[dict]:
         if not isinstance(session_id, str) or not session_id:
             return []
         cutoff = time.monotonic() - TOOL_PENDING_TTL
         with self._pending_lock:
+            self._prune_pending_locked(cutoff)
             queue = self._pending_tools.get(session_id)
             if not queue:
                 return []
@@ -963,16 +998,7 @@ def _account_balance(
 def _captured_session_usage(stats: Any) -> dict:
     if not isinstance(stats, Mapping):
         return {}
-    usage: dict[str, Any] = {}
-    for name, aliases in _USAGE_FIELDS:
-        value = _metadata_int(_read_field(stats, *aliases))
-        if value is not None:
-            usage[name] = value
-    if "total_tokens" not in usage:
-        input_tokens = usage.get("input_tokens")
-        output_tokens = usage.get("output_tokens")
-        if input_tokens is not None and output_tokens is not None:
-            usage["total_tokens"] = input_tokens + output_tokens
+    usage = _usage_counters(stats)
     api_calls = _metadata_int(_read_field(stats, "api_calls"))
     if api_calls is not None:
         usage["api_calls"] = api_calls
@@ -1362,7 +1388,7 @@ def _recent_tool_calls(messages: list) -> list[dict]:
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if isinstance(message, Mapping) and message.get("role") == "user":
-            start = index + 1
+            start = max(start, index + 1)
             break
     for message in messages[start:]:
         if not isinstance(message, Mapping) or message.get("role") != "assistant":
@@ -1570,13 +1596,10 @@ def _line_matches_record(line: str, record: Mapping) -> bool:
 
 
 def _tool_call_key(record: Mapping) -> str:
-    content_key = _tool_call_content_key(record)
-    if not content_key:
-        return ""
     identifier = record.get("id")
     if isinstance(identifier, str) and identifier:
         return f"id:{identifier}"
-    return content_key
+    return _tool_call_content_key(record)
 
 
 def _tool_call_content_key(record: Mapping) -> str:
@@ -1651,19 +1674,21 @@ def collect_tool_frames(
         getattr(session, "node_id", ""),
     )
     pending_records = service.pending_tool_calls(agent_session_id)
-    history_records = _recent_tool_calls(_agent_history(agent))
-    records: list[dict] = []
+    history_records = service.history_tool_calls(
+        session.chat_id, _agent_history(agent)
+    )
+    records: list[tuple[dict, str]] = []
     seen_keys: set[str] = set()
     seen_content: set[str] = set()
     for record in (*pending_records, *history_records):
         key = _tool_call_key(record)
-        content_key = _tool_call_content_key(record)
+        content_key = record.get("content_key") or _tool_call_content_key(record)
         if not key or key in seen_keys or content_key in seen_content:
             continue
         seen_keys.add(key)
         if content_key:
             seen_content.add(content_key)
-        records.append(record)
+        records.append((record, key))
     if not records:
         for _line in lines:
             _debug_tool_frames(
@@ -1679,21 +1704,20 @@ def collect_tool_frames(
         return []
     frames: list[dict] = []
     for line in lines:
-        candidates: list[dict] = []
-        for record in records:
-            key = _tool_call_key(record)
-            if not key or service.tool_announced(session.chat_id, key):
-                continue
-            candidates.append(record)
+        candidates = [
+            (record, key)
+            for record, key in records
+            if not service.tool_announced(session.chat_id, key)
+        ]
         matches = [
-            record
-            for record in candidates
+            (record, key)
+            for record, key in candidates
             if _line_matches_record(line, record)
         ]
         announced_matches = [
-            record
-            for record in records
-            if service.tool_announced(session.chat_id, _tool_call_key(record))
+            (record, key)
+            for record, key in records
+            if service.tool_announced(session.chat_id, key)
             and _line_matches_record(line, record)
         ]
         if not matches:
@@ -1712,8 +1736,8 @@ def collect_tool_frames(
             matches=len(matches),
             reason=reason,
         )
-        matched_keys = {_tool_call_key(record) for record in matches}
-        for record in candidates[:TOOL_FRAME_DEBUG_CANDIDATES_MAX]:
+        matched_keys = {key for _record, key in matches}
+        for record, key in candidates[:TOOL_FRAME_DEBUG_CANDIDATES_MAX]:
             _debug_tool_frames(
                 "candidate",
                 stream=stream,
@@ -1723,12 +1747,11 @@ def collect_tool_frames(
                 tool_name=_diagnostic_identifier(
                     record.get("name", ""), diagnostic_private
                 ),
-                matched=_tool_call_key(record) in matched_keys,
+                matched=key in matched_keys,
             )
         if len(matches) != 1:
             continue
-        record = matches[0]
-        key = _tool_call_key(record)
+        record, key = matches[0]
         service.mark_tool_announced(session.chat_id, key)
         service.forget_tool_call(agent_session_id, key)
         prepared = _bound_tool_arguments(record["arguments"], record["name"])
@@ -1884,7 +1907,7 @@ def build_prompt_handler(
         source = _stream_source(adapter, session)
         event = event_factory(text=text, source=source)
         service.router.reset(session.chat_id)
-        service.reset_tool_tracking(session.chat_id)
+        service.release_tool_tracking(session.chat_id)
 
         async def _flush_before_fail(message: str) -> str | None:
             if message not in (transport.ERR_INTERNAL, transport.ERR_TIMEOUT):

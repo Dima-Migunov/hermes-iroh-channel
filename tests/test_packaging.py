@@ -99,9 +99,9 @@ def test_pyproject_declares_iroh_range():
     assert any(dep.startswith("iroh>=1.2") and "<2" in dep for dep in dependencies)
 
 
-def test_entry_point_imports_without_hermes_or_iroh():
+def test_entry_point_imports_without_hermes_or_iroh(monkeypatch):
     for name in ("gateway", "gateway.config", "iroh"):
-        sys.modules.pop(name, None)
+        monkeypatch.delitem(sys.modules, name, raising=False)
 
     spec = importlib.util.spec_from_file_location(
         "_iroh_channel_entry", ROOT / "__init__.py"

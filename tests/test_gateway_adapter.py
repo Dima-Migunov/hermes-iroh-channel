@@ -1356,6 +1356,70 @@ def test_remember_tool_call_rejects_non_finite_float_mapping():
     assert service.pending_tool_calls("hermes-s1") == []
 
 
+def test_pending_tool_calls_drop_expired_queues(monkeypatch):
+    service = gateway_adapter.ChannelService()
+    service.remember_tool_call("hermes-s1", "call_old", "web_search", {"query": QUERY})
+    monkeypatch.setattr(gateway_adapter, "TOOL_PENDING_TTL", -1.0)
+
+    assert service.pending_tool_calls("hermes-s1") == []
+    assert service._pending_tools == {}
+
+
+def test_history_tool_calls_reparses_only_after_a_change(monkeypatch):
+    service = gateway_adapter.ChannelService()
+    calls = []
+    original = gateway_adapter._recent_tool_calls
+
+    def counting(messages):
+        calls.append(messages)
+        return original(messages)
+
+    monkeypatch.setattr(gateway_adapter, "_recent_tool_calls", counting)
+    messages = [{"role": "user", "content": "go"}]
+
+    first = service.history_tool_calls("chat", messages)
+    second = service.history_tool_calls("chat", messages)
+    assert first is second
+    assert len(calls) == 1
+
+    messages.append({"role": "assistant", "content": "done"})
+    service.history_tool_calls("chat", messages)
+    assert len(calls) == 2
+
+
+def test_tool_call_key_uses_the_id_without_hashing_arguments(monkeypatch):
+    def fail(record):
+        raise AssertionError("content key must not be computed")
+
+    monkeypatch.setattr(gateway_adapter, "_tool_call_content_key", fail)
+
+    assert gateway_adapter._tool_call_key(
+        {"id": "call_1", "name": "web_search", "arguments": {}}
+    ) == "id:call_1"
+
+
+def test_recent_tool_calls_stays_within_the_recent_window():
+    messages = [{"role": "user", "content": "old turn"}]
+    for index in range(30):
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": f"call_{index}",
+                        "function": {"name": "web_search", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+
+    records = gateway_adapter._recent_tool_calls(messages)
+
+    assert [record["id"] for record in records] == [
+        f"call_{index}" for index in range(18, 30)
+    ]
+
+
 def test_remember_tool_call_ignores_recursion_in_json_decode(monkeypatch):
     service = gateway_adapter.ChannelService()
 
@@ -2022,6 +2086,18 @@ def test_tool_frame_diagnostics_require_explicit_enablement(
         assert router.consume("raw-chat-private", "partial progress") == ""
 
     assert tool_frame_debug_messages(caplog) == ""
+
+
+def test_disabled_diagnostics_do_not_hash_identifiers(monkeypatch):
+    monkeypatch.delenv("HERMES_IROH_DEBUG_TOOL_FRAMES", raising=False)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("diagnostics must not hash while disabled")
+
+    monkeypatch.setattr(gateway_adapter.hashlib, "sha256", fail)
+
+    assert gateway_adapter._diagnostic_stream("raw-chat-private") == "-"
+    assert gateway_adapter._diagnostic_identifier("call_private") == "-"
 
 
 async def test_enabled_tool_frame_diagnostics_are_content_free(

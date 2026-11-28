@@ -208,3 +208,17 @@ def test_env_var_is_read_from_environment(tmp_path, monkeypatch):
     allowlist = transport.Allowlist(path=tmp_path / "allowlist.json")
 
     assert allowlist.check(NODE_C) is True
+
+
+def test_env_entries_refresh_when_the_value_changes(tmp_path):
+    env = {"value": NODE_A}
+    allowlist = transport.Allowlist(
+        path=tmp_path / "allowlist.json",
+        env_reader=lambda: env["value"],
+    )
+    assert allowlist.check(NODE_A) is True
+
+    env["value"] = NODE_B
+
+    assert allowlist.check(NODE_B) is True
+    assert allowlist.check(NODE_A) is False

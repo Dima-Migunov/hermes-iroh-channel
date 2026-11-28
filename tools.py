@@ -399,7 +399,9 @@ PRESENT_TOOL_SCHEMA = {
 }
 
 # Hermes reuses this module but creates a new context when the adapter loads.
-_registered_manifests: dict[int, object] = {}
+# Registration happens once per plugin load, so only the latest manifest can be
+# a live duplicate; keeping every old one leaks on adapter reloads.
+_last_registered_manifest: Any = None
 
 
 def _present(args: dict, **kwargs: Any) -> str:
@@ -409,6 +411,8 @@ def _present(args: dict, **kwargs: Any) -> str:
 
 def register_tools(ctx: Any) -> bool:
     """Register ``present`` once per plugin manifest and report availability."""
+    global _last_registered_manifest
+
     register_tool = getattr(ctx, "register_tool", None)
     if not callable(register_tool):
         logger.info(
@@ -417,8 +421,7 @@ def register_tools(ctx: Any) -> bool:
         return False
 
     manifest = getattr(ctx, "manifest", None)
-    manifest_id = id(manifest)
-    if manifest is not None and _registered_manifests.get(manifest_id) is manifest:
+    if manifest is not None and _last_registered_manifest is manifest:
         return True
 
     try:
@@ -437,5 +440,5 @@ def register_tools(ctx: Any) -> bool:
     if registration is None:
         return False
     if manifest is not None:
-        _registered_manifests[manifest_id] = manifest
+        _last_registered_manifest = manifest
     return True

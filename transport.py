@@ -546,6 +546,8 @@ class Allowlist:
         self._file_entries: frozenset[str] = frozenset()
         self._file_stamp: Optional[tuple[int, int]] = None
         self._file_unsafe: Optional[str] = None
+        self._env_raw: Optional[str] = None
+        self._env_cache: Optional[frozenset[str]] = None
         self._loaded = False
 
     def _read_env(self) -> str:
@@ -654,12 +656,17 @@ class Allowlist:
 
     def _env_entries(self) -> frozenset[str]:
         raw = self._env_reader() or ""
+        if raw == self._env_raw and self._env_cache is not None:
+            return self._env_cache
         parts = re.split(r"[,\s]+", raw.strip())
-        return frozenset(
+        entries = frozenset(
             value
             for value in (self._valid_entry(part) for part in parts if part.strip())
             if value is not None
         )
+        self._env_raw = raw
+        self._env_cache = entries
+        return entries
 
     def entries(self) -> frozenset[str]:
         self._reload_if_changed()
@@ -748,19 +755,14 @@ def delta_frame(content: str) -> dict:
     return {"type": "delta", "content": content}
 
 
-def tool_frame(
+def _build_tool_frame(
     tool_id: str,
     name: str,
     arguments: dict,
     *,
     truncated: bool = False,
-) -> Optional[dict]:
-    """Build one bounded ``tool`` frame, or None when it cannot be sent safely.
-
-    Arguments are display data: an oversized, non-object, or unencodable payload
-    is dropped rather than split, because a client must never see a partial JSON
-    object. Values are not logged.
-    """
+) -> Optional[tuple[dict, bytes]]:
+    """Build one bounded ``tool`` frame and its encoded bytes, or None."""
     if not isinstance(name, str) or not name:
         return None
     if not isinstance(arguments, dict):
@@ -778,7 +780,24 @@ def tool_frame(
         return None
     if len(encoded) > MAX_TOOL_FRAME_BYTES:
         return None
-    return frame
+    return frame, encoded
+
+
+def tool_frame(
+    tool_id: str,
+    name: str,
+    arguments: dict,
+    *,
+    truncated: bool = False,
+) -> Optional[dict]:
+    """Build one bounded ``tool`` frame, or None when it cannot be sent safely.
+
+    Arguments are display data: an oversized, non-object, or unencodable payload
+    is dropped rather than split, because a client must never see a partial JSON
+    object. Values are not logged.
+    """
+    built = _build_tool_frame(tool_id, name, arguments, truncated=truncated)
+    return None if built is None else built[0]
 
 
 def done_frame(metadata: Optional[dict] = None) -> dict:
@@ -1005,15 +1024,15 @@ class StreamSession:
         """
         if not self._can_write():
             return False
-        frame = tool_frame(tool_id, name, arguments, truncated=truncated)
-        if frame is None:
+        built = _build_tool_frame(tool_id, name, arguments, truncated=truncated)
+        if built is None:
             return False
-        size = len(encode_frame(frame))
-        await self._write(frame)
+        frame, encoded = built
+        await self._write(frame, encoded=encoded)
         if self.cancelled:
             return False
         self.tool_frames_sent += 1
-        self.tool_bytes_sent += size
+        self.tool_bytes_sent += len(encoded)
         return True
 
     async def finish(self, metadata: Optional[dict] = None) -> None:
@@ -1074,17 +1093,31 @@ class StreamSession:
         self.cancelled = True
         self.finished.set()
 
-    async def _write(self, frame: dict, *, terminal: bool = False) -> None:
+    async def _write(
+        self,
+        frame: dict,
+        *,
+        terminal: bool = False,
+        encoded: Optional[bytes] = None,
+    ) -> None:
         async with self._write_lock:
-            await self._write_locked(frame, terminal=terminal)
+            await self._write_locked(frame, terminal=terminal, encoded=encoded)
 
-    async def _write_locked(self, frame: dict, *, terminal: bool = False) -> None:
+    async def _write_locked(
+        self,
+        frame: dict,
+        *,
+        terminal: bool = False,
+        encoded: Optional[bytes] = None,
+    ) -> None:
         if self.cancelled:
             return
         if self.terminal and not terminal:
             return
         try:
-            await self._send.write_all(encode_frame(frame))
+            await self._send.write_all(
+                encode_frame(frame) if encoded is None else encoded
+            )
         except asyncio.CancelledError:
             if terminal:
                 # The frame may already be on the wire; never write another.

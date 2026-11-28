@@ -126,6 +126,23 @@ async def test_tool_frame_precedes_delta_and_done():
     assert session.tool_frames_sent == 1
 
 
+async def test_emit_tool_encodes_the_frame_once(monkeypatch):
+    session, _send = make_session()
+    await session.start()
+    calls = 0
+    original = transport.encode_frame
+
+    def counting(frame):
+        nonlocal calls
+        calls += 1
+        return original(frame)
+
+    monkeypatch.setattr(transport, "encode_frame", counting)
+
+    assert await session.emit_tool("call_1", "web_search", {"query": "q"}) is True
+    assert calls == 1
+
+
 async def test_tool_frame_after_terminal_is_dropped():
     session, send = make_session()
     await session.start()
