@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import pytest
-from jsonschema import Draft202012Validator
+
+jsonschema = pytest.importorskip("jsonschema")
+Draft202012Validator = jsonschema.Draft202012Validator
 
 from tools import PRESENT_TOOL_SCHEMA
 
