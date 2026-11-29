@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,27 @@ def test_metadata_versions_match():
     version = release.ensure_metadata_in_sync()
 
     assert release.SEMVER.match(version)
+
+
+def test_attachment_release_guidance_rejects_unreleased_minimum_versions():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "### Attachment release notes" in readme
+    guidance = readme.split("### Attachment release notes", 1)[1].split("\n## ", 1)[0]
+    prose = " ".join(guidance.lower().split())
+    assert "actual released attachment-capable version" in prose
+    assert "do not guess" in prose
+    assert "release automation remains the source of truth" in prose
+    assert "text-only clients remain compatible" in prose
+    assert "attachments require the advertised minimum server version" in prose
+
+    for version in re.findall(
+        r"Minimum attachment-capable server plugin: v(\d+\.\d+\.\d+)", guidance
+    ):
+        tag = f"v{version}"
+        assert release.git("tag", "--list", tag) == tag
+        manifest = release.git("show", f"{tag}:plugin.yaml").lower()
+        assert "inbound image and file attachments" in " ".join(manifest.split())
 
 
 @pytest.mark.parametrize(

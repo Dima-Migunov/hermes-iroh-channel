@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import sys
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,10 @@ import transport
 
 NODE_A = "a" * 64
 NODE_B = "b" * 64
+
+
+class FakeMessageType(Enum):
+    TEXT = "TEXT"
 
 
 # --------------------------------------------------------------------------- #
@@ -2490,6 +2495,265 @@ async def test_disconnect_is_idempotent(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+async def test_attachment_staging_is_sequential_and_preserves_metadata(monkeypatch):
+    calls = []
+    events = []
+
+    async def stage(kind, data, filename, mime_type=None, default_kind=None):
+        events.append(("start", filename))
+        assert len([event for event in events if event[0] == "start"]) == len(
+            [event for event in events if event[0] == "end"]
+        ) + 1
+        await asyncio.sleep(0)
+        if kind == "image":
+            calls.append((kind, data, filename, mime_type, default_kind))
+        else:
+            calls.append((kind, data, filename))
+        events.append(("end", filename))
+
+    async def cache_media(data, *, filename, mime_type, default_kind):
+        await stage("image", data, filename, mime_type, default_kind)
+        return SimpleNamespace(path=f"/cache/{filename}")
+
+    async def cache_document(data, *, filename):
+        await stage("document", data, filename)
+        return f"/cache/{filename}"
+
+    base = type(sys)("gateway.platforms.base")
+    base.cache_media_bytes_async = cache_media
+    base.cache_document_from_bytes_async = cache_document
+    monkeypatch.setitem(sys.modules, "gateway.platforms.base", base)
+    files = [
+        ("image.png", "image/png", b"png"),
+        ("photo.jpeg", "image/jpeg", b"jpeg"),
+        ("loop.gif", "image/gif", b"gif"),
+        ("still.webp", "image/webp", b"webp"),
+        ("report.pdf", "application/pdf", b"pdf"),
+        ("voice.mp3", "audio/mpeg", b"mp3"),
+        ("clip.mp4", "video/mp4", b"mp4"),
+        ("vector.svg", "image/svg+xml", b"svg"),
+    ]
+    names = [name for name, _, _ in files]
+    attachments = tuple(
+        transport.AttachmentData(
+            metadata=transport.Attachment(
+                id=f"a{index}",
+                name=name,
+                mime=mime,
+                size=len(data),
+            ),
+            data=data,
+        )
+        for index, (name, mime, data) in enumerate(files)
+    )
+
+    staged = await gateway_adapter._stage_attachments(attachments)
+
+    assert calls == [
+        ("image", b"png", "image.png", "image/png", "image"),
+        ("image", b"jpeg", "photo.jpeg", "image/jpeg", "image"),
+        ("image", b"gif", "loop.gif", "image/gif", "image"),
+        ("image", b"webp", "still.webp", "image/webp", "image"),
+        ("document", b"pdf", "report.pdf"),
+        ("document", b"mp3", "voice.mp3"),
+        ("document", b"mp4", "clip.mp4"),
+        ("document", b"svg", "vector.svg"),
+    ]
+    assert events == [
+        (action, name) for name in names for action in ("start", "end")
+    ]
+    assert staged == tuple(f"/cache/{name}" for name in names)
+
+
+async def test_attachment_prompt_builds_one_event_with_ordered_media(
+    tmp_path, monkeypatch
+):
+    async def cache_media(data, *, filename, mime_type, default_kind):
+        return SimpleNamespace(path=f"/cache/{filename}", media_type=mime_type)
+
+    async def cache_document(data, *, filename):
+        return f"/cache/{filename}"
+
+    base = type(sys)("gateway.platforms.base")
+    base.cache_media_bytes_async = cache_media
+    base.cache_document_from_bytes_async = cache_document
+    base.MessageType = FakeMessageType
+    monkeypatch.setitem(sys.modules, "gateway.platforms.base", base)
+    attachments = tuple(
+        transport.AttachmentData(
+            metadata=transport.Attachment(
+                id=attachment_id,
+                name=name,
+                mime=mime,
+                size=len(data),
+            ),
+            data=data,
+        )
+        for attachment_id, name, mime, data in [
+            ("image", "diagram.png", "image/png", b"png"),
+            ("document", "notes.pdf", "application/pdf", b"pdf"),
+        ]
+    )
+    adapter, service = make_adapter(tmp_path)
+    session, send = make_session(tmp_path, session_id="media")
+    await register_session(adapter, service, session)
+    handler = gateway_adapter.build_prompt_handler(service, adapter, FakeEvent)
+
+    await handler(session, "review these", attachments)
+
+    assert len(adapter.submitted) == 1
+    event = adapter.submitted[0]
+    assert event.text == "review these"
+    assert event.source.chat_id == f"{NODE_A}:media"
+    assert event.media_urls == ["/cache/diagram.png", "/cache/notes.pdf"]
+    assert event.media_types == ["image/png", "application/pdf"]
+    assert event.media_filenames == ["diagram.png", "notes.pdf"]
+    assert event.message_type is FakeMessageType.TEXT
+    assert event.media_text_inlined == []
+    assert isinstance(event.media_text_inlined, list)
+    assert [frame["type"] for frame in send.frames()] == ["start"]
+
+
+async def test_attachment_only_prompt_builds_one_empty_text_media_event(
+    tmp_path, monkeypatch
+):
+    async def cache_media(data, *, filename, mime_type, default_kind):
+        return SimpleNamespace(path="/cache/photo.webp", media_type=mime_type)
+
+    base = type(sys)("gateway.platforms.base")
+    base.cache_media_bytes_async = cache_media
+    base.MessageType = FakeMessageType
+    monkeypatch.setitem(sys.modules, "gateway.platforms.base", base)
+    attachment = transport.AttachmentData(
+        metadata=transport.Attachment(
+            id="photo", name="photo.webp", mime="image/webp", size=5
+        ),
+        data=b"webp",
+    )
+    adapter, service = make_adapter(tmp_path)
+    session, send = make_session(tmp_path)
+    await register_session(adapter, service, session)
+    handler = gateway_adapter.build_prompt_handler(service, adapter, FakeEvent)
+
+    await handler(session, "", (attachment,))
+
+    assert len(adapter.submitted) == 1
+    event = adapter.submitted[0]
+    assert event.text == ""
+    assert event.media_urls == ["/cache/photo.webp"]
+    assert event.media_types == ["image/webp"]
+    assert event.media_filenames == ["photo.webp"]
+    assert event.message_type is FakeMessageType.TEXT
+    assert event.media_text_inlined == []
+    assert isinstance(event.media_text_inlined, list)
+    assert [frame["type"] for frame in send.frames()] == ["start"]
+
+
+@pytest.mark.parametrize("fail_at", [0, 1], ids=["first-file", "later-file"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        ValueError("inbound media limit"),
+        OSError("cache I/O failure"),
+        RuntimeError("secret-file-contents"),
+    ],
+    ids=["invalid-media", "media-limit", "cache-io", "unexpected"],
+)
+async def test_attachment_staging_failure_is_all_or_nothing(
+    tmp_path, monkeypatch, caplog, fail_at, failure
+):
+    caplog.set_level(logging.DEBUG, logger="gateway_adapter")
+    cached = []
+
+    async def cache_media(data, *, filename, mime_type, default_kind):
+        if len(cached) == fail_at:
+            if failure is not None:
+                raise failure
+            return None
+        cached.append(filename)
+        return SimpleNamespace(path=f"/cache/{filename}", media_type=mime_type)
+
+    base = type(sys)("gateway.platforms.base")
+    base.cache_media_bytes_async = cache_media
+    monkeypatch.setitem(sys.modules, "gateway.platforms.base", base)
+    attachments = tuple(
+        transport.AttachmentData(
+            metadata=transport.Attachment(
+                id=f"a{index}",
+                name=f"file-{index}.png",
+                mime="image/png",
+                size=1,
+            ),
+            data=b"x",
+        )
+        for index in range(2)
+    )
+    prompt = json.dumps(
+        {
+            "type": "prompt",
+            "session_id": "default",
+            "text": "review these",
+            "attachments": [
+                {
+                    "id": item.metadata.id,
+                    "name": item.metadata.name,
+                    "mime": item.metadata.mime,
+                    "size": item.metadata.size,
+                }
+                for item in attachments
+            ],
+        }
+    ).encode() + b"\n"
+    payload = prompt + b"".join(
+        json.dumps(
+            {"type": "attachment", "id": item.metadata.id, "data": "eA=="}
+        ).encode() + b"\n"
+        for item in attachments
+    )
+
+    class FakeRecv:
+        def __init__(self):
+            self.payload = payload
+
+        async def read(self, size_limit):
+            if self.payload is None:
+                return b""
+            data, self.payload = self.payload, None
+            assert len(data) <= size_limit
+            return data
+
+    class FakeBi:
+        def recv(self):
+            return FakeRecv()
+
+        def send(self):
+            return send
+
+    adapter, service = make_adapter(tmp_path)
+    server = transport.ChannelServer(
+        key_store=service.key_store,
+        allowlist=allow_node_allowlist(tmp_path),
+        prompt_handler=gateway_adapter.build_prompt_handler(
+            service, adapter, FakeEvent
+        ),
+    )
+    send = FakeSend()
+
+    await server._serve_stream(FakeBi(), NODE_A)
+
+    assert cached == ["file-0.png"] * fail_at
+    assert adapter.submitted == []
+    assert send.frames() == [
+        {"type": "start", "session_id": "default"},
+        {"type": "error", "message": transport.ERR_ATTACHMENT_REJECTED},
+    ]
+    assert send.closed is True
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+    assert "secret-file-contents" not in caplog.text
+
+
 async def test_prompt_submission_builds_one_event_with_session_keying(tmp_path):
     adapter, service = make_adapter(tmp_path)
     session, send = make_session(tmp_path, session_id="conv-1")
@@ -2507,6 +2771,10 @@ async def test_prompt_submission_builds_one_event_with_session_keying(tmp_path):
     assert event.source.user_id == NODE_A
     assert event.source.chat_type == "dm"
     assert event.source.user_name == NODE_A[:12]
+    assert "media_urls" not in event.__dict__
+    assert "media_types" not in event.__dict__
+    assert "media_filenames" not in event.__dict__
+    assert "media_text_inlined" not in event.__dict__
 
 
 async def test_answer_prompt_is_forwarded_unchanged(tmp_path):
@@ -3902,10 +4170,15 @@ class FakePlatform:
         self.name = name
 
 
-def test_platform_hint_without_present_keeps_base_text():
+def test_platform_hint_without_present_describes_inbound_attachments():
     hint = gateway_adapter._platform_hint(False)
 
     assert hint == gateway_adapter.PLATFORM_HINT
+    assert "images and files" in hint
+    assert "current turn" in hint
+    assert "streamed incrementally as plain text" in hint
+    assert "assistant-to-user file delivery is not supported" in hint.lower()
+    assert "never claim to send files or images" in hint
     assert "present" not in hint
     assert "⟨answer⟩" not in hint
 
@@ -3913,7 +4186,9 @@ def test_platform_hint_without_present_keeps_base_text():
 def test_platform_hint_with_present_describes_turn_boundary_and_answer_marker():
     hint = gateway_adapter._platform_hint(True)
 
-    assert hint.startswith(gateway_adapter.PLATFORM_HINT)
+    assert hint == (
+        gateway_adapter.PLATFORM_HINT + gateway_adapter.INTERACTIVE_PLATFORM_HINT
+    )
     assert "`present`" in hint
     assert "end your turn" in hint.lower()
     assert "do not wait" in hint.lower()

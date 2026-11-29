@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sys
@@ -26,6 +27,19 @@ def json_blocks(text: str) -> list[str]:
     return re.findall(r"```json\n(.*?)```", text, re.S)
 
 
+def json_lines(section: str) -> list[str]:
+    return [
+        line
+        for block in json_blocks(section)
+        for line in block.strip().splitlines()
+        if line.strip()
+    ]
+
+
+def section(text: str, heading: str) -> str:
+    return text.split(heading, 1)[1].split("###", 1)[0]
+
+
 def frame_lines(text: str) -> list[str]:
     section = text.split("Documented examples")[1].split("```json")[1]
     block = section.split("```", 1)[0]
@@ -47,6 +61,46 @@ def test_documented_frame_examples_are_single_line_objects():
         payload = json.loads(line)
         assert isinstance(payload, dict)
         assert "type" in payload
+
+
+def test_documented_hello_examples_match_the_codec():
+    lines = json_lines(section(readme_text(), "### Protocol-2 capability hello"))
+
+    assert lines == [
+        '{"type":"hello","protocol":2}',
+        '{"type":"hello","protocol":2,"features":["attachments"]}',
+    ]
+    response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
+    assert json.loads(lines[1]) == response == {
+        "type": "hello",
+        "protocol": 2,
+        "features": ["attachments"],
+    }
+
+
+def test_documented_attachment_examples_parse_and_match_the_declared_size():
+    lines = json_lines(section(readme_text(), "### Attachment prompts"))
+
+    assert len(lines) == 2
+    prompt = transport.parse_prompt(lines[0].encode("utf-8") + b"\n")
+    assert prompt.session_id == "default"
+    assert prompt.text == "Read this note"
+    assert len(prompt.attachments) == 1
+    metadata = prompt.attachments[0]
+    assert (metadata.id, metadata.name, metadata.mime, metadata.size) == (
+        "notes_1",
+        "notes.txt",
+        "text/plain",
+        6,
+    )
+
+    chunk_id, data = transport.parse_attachment_chunk(lines[1].encode("utf-8") + b"\n")
+    encoded = json.loads(lines[1])["data"]
+    assert encoded == "aGVsbG8h"
+    assert chunk_id == metadata.id
+    assert data == b"hello!"
+    assert len(data) == metadata.size
+    assert base64.b64encode(data).decode("ascii") == encoded
 
 
 def test_documented_prompt_examples_parse_with_the_codec():
@@ -88,6 +142,9 @@ def test_every_documented_error_value_is_implemented():
     assert documented <= transport.ERROR_VALUES
     required = {
         transport.ERR_INVALID_PROMPT,
+        transport.ERR_INVALID_ATTACHMENT,
+        transport.ERR_ATTACHMENT_TOO_LARGE,
+        transport.ERR_ATTACHMENT_REJECTED,
         transport.ERR_PROMPT_TOO_LARGE,
         transport.ERR_SESSION_BUSY,
         transport.ERR_TIMEOUT,
@@ -114,6 +171,27 @@ def test_documented_limits_match_constants():
     )
     assert (
         f"| Response metadata per `done` frame | {transport.MAX_METADATA_BYTES} bytes |"
+        in text
+    )
+    assert f"| Attachments per prompt | {transport.MAX_ATTACHMENTS} |" in text
+    assert (
+        f"| Attachment size | {transport.MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB per file |"
+        in text
+    )
+    assert (
+        f"| Declared attachment total | {transport.MAX_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB |"
+        in text
+    )
+    assert (
+        f"| Client raw attachment chunk | {transport.ATTACHMENT_CLIENT_CHUNK_BYTES // 1024} KiB |"
+        in text
+    )
+    assert (
+        f"| Attachment upload total deadline | {int(transport.ATTACHMENT_UPLOAD_TIMEOUT)} s from prompt receipt |"
+        in text
+    )
+    assert (
+        f"| Attachment inter-chunk idle deadline | {int(transport.ATTACHMENT_IDLE_TIMEOUT)} s |"
         in text
     )
 
@@ -232,7 +310,47 @@ def test_documented_chat_id_formula_matches_implementation():
     assert transport.make_chat_id("node", "s") == "node:s"
 
 
-def test_readme_does_not_promise_attachments():
-    text = readme_text().lower()
+def test_readme_compatibility_matrix_matches_supported_behaviors():
+    text = readme_text()
 
-    assert "no attachments" in text or "attachments are not" in text
+    assert "### Client/server compatibility" in text
+    compatibility = text.split("### Client/server compatibility", 1)[1].split("###", 1)[0]
+    rows = set()
+    for line in compatibility.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.replace("`", "").split("|")[1:-1]]
+        row = " ".join(" ".join(cells).split())
+        if row.startswith(("Legacy text-only", "Protocol-2")):
+            rows.add(row)
+    assert rows == {
+        "Legacy text-only Attachment-capable Existing text prompts work without a hello exchange",
+        "Protocol-2 Attachment-capable Hello advertises attachments; text and attachment turns work",
+        "Protocol-2 Pre-protocol-2 Hello returns invalid_prompt; disable attachments, continue text on a separate stream, and show an actionable server-update notice if an attachment was requested",
+        "Legacy text-only Pre-protocol-2 Existing text behavior is unchanged",
+    }
+
+
+def test_readme_documents_server_first_rollout_and_text_rollback():
+    text = readme_text()
+
+    assert "### Rollout and rollback" in text
+    rollout = text.split("### Rollout and rollback", 1)[1].split("\n## ", 1)[0]
+    prose = " ".join(rollout.lower().split())
+    assert "release and deploy the attachment-capable server plugin first" in prose
+    assert "legacy text-only clients remain compatible" in prose
+    assert "continue with text" in prose
+    assert "actionable server-update notice" in prose
+    assert "no data migration" in prose
+
+
+def test_readme_documents_inbound_attachments_without_outbound_delivery():
+    text = readme_text().lower()
+    prose = " ".join(text.split())
+
+    assert "inbound attachments only" in prose
+    assert "users can send images and files for the current turn" in prose
+    assert "replies remain streamed plain text" in prose
+    assert "does not deliver assistant files or images" in prose
+    assert "no attachments" not in prose
+    assert "attachments are not supported" not in prose

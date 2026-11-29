@@ -45,9 +45,18 @@ class FakeRecv:
         return data
 
 
+class EofRecv(FakeRecv):
+    async def read(self, size_limit: int) -> bytes:
+        self.reads += 1
+        if self.payload is None:
+            return b""
+        data, self.payload = self.payload[:size_limit], self.payload[size_limit:]
+        return data
+
+
 class FakeBi:
     def __init__(self, payload: bytes | None = None) -> None:
-        self._recv = FakeRecv(payload)
+        self._recv = FakeRecv(payload) if payload is None else EofRecv(payload)
         self._send = FakeSend()
 
     def recv(self) -> FakeRecv:
@@ -64,6 +73,51 @@ def prompt_bytes(text: str = "hi", session_id: str = "default") -> bytes:
     return json.dumps(
         {"type": "prompt", "session_id": session_id, "text": text}
     ).encode() + b"\n"
+
+
+def attachment_prompt_bytes(session_id: str = "default") -> bytes:
+    return json.dumps(
+        {
+            "type": "prompt",
+            "session_id": session_id,
+            "text": "hi",
+            "attachments": [
+                {
+                    "id": "a1",
+                    "name": "a.bin",
+                    "mime": "application/octet-stream",
+                    "size": 1,
+                }
+            ],
+        }
+    ).encode() + b"\n"
+
+
+def attachment_chunk_bytes(attachment_id: str = "a1", data: str = "YQ==") -> bytes:
+    return json.dumps(
+        {"type": "attachment", "id": attachment_id, "data": data}
+    ).encode() + b"\n"
+
+
+class GatedRecv:
+    def __init__(self, prompt: bytes, chunk: bytes) -> None:
+        self._prompt = prompt
+        self._chunk = chunk
+        self.waiting = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def read(self, size_limit: int) -> bytes:
+        if self._prompt is not None:
+            data, self._prompt = self._prompt, None
+            assert len(data) <= size_limit
+            return data
+        self.waiting.set()
+        await self.release.wait()
+        if self._chunk is not None:
+            data, self._chunk = self._chunk, None
+            assert len(data) <= size_limit
+            return data
+        return b""
 
 
 def make_server(
@@ -101,6 +155,151 @@ def rewrite_allowlist(path: Path, ids) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Capability negotiation
+# --------------------------------------------------------------------------- #
+
+
+async def test_hello_finishes_without_creating_or_invoking_a_session(tmp_path):
+    server = make_server(tmp_path)
+    invoked = []
+
+    async def handler(session, text):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(b'{"type":"hello","protocol":2}\n')
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [
+        {
+            "type": "hello",
+            "protocol": 2,
+            "features": ["attachments"],
+        }
+    ]
+    assert bi._send.closed is True
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._node_prompt_times == {}
+
+
+async def test_hello_finishes_write_side_after_reply_without_agent_turn(tmp_path):
+    server = make_server(tmp_path)
+    invoked = []
+
+    async def handler(session, text):
+        invoked.append(text)
+        await session.finish()
+
+    class RecordingSend(FakeSend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.events: list[str] = []
+
+        async def write_all(self, data: bytes) -> None:
+            self.events.append("write")
+            await super().write_all(data)
+
+        async def finish(self) -> None:
+            self.events.append("finish")
+            await super().finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(b'{"type":"hello","protocol":2}\n')
+    bi._send = RecordingSend()
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi._send.events == ["write", "finish"]
+    assert bi._send.closed is True
+    assert invoked == []
+    assert server._sessions == {}
+
+
+async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
+    server = make_server(tmp_path)
+    invoked = []
+
+    async def handler(session, text):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(
+        b'{"type":"hello","protocol":2}\n'
+        b'{"type":"prompt","text":"must not run"}\n'
+    )
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [
+        {
+            "type": "hello",
+            "protocol": 2,
+            "features": ["attachments"],
+        }
+    ]
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._node_prompt_times == {}
+
+
+async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
+    server = make_server(tmp_path)
+    prefix = b'{"type":"hello","protocol":2}'
+    raw = prefix + b" " * (transport.MAX_PROMPT_BYTES - len(prefix)) + b"\n"
+    bi = FakeBi(raw)
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [
+        {
+            "type": "hello",
+            "protocol": 2,
+            "features": ["attachments"],
+        }
+    ]
+    assert bi._send.closed is True
+
+
+async def test_hello_rejects_an_oversized_line(tmp_path):
+    server = make_server(tmp_path)
+    prefix = b'{"type":"hello","protocol":2}'
+    raw = prefix + b" " * (transport.MAX_PROMPT_BYTES - len(prefix) + 1) + b"\n"
+    bi = FakeBi(raw)
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [
+        {"type": "error", "message": transport.ERR_PROMPT_TOO_LARGE}
+    ]
+    assert bi._send.closed is True
+    assert server._sessions == {}
+
+
+async def test_hello_times_out_without_starting_an_agent_turn(tmp_path):
+    server = make_server(tmp_path, prompt_timeout=0.01)
+    invoked = []
+
+    async def handler(session, text):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(None)
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [{"type": "error", "message": transport.ERR_TIMEOUT}]
+    assert bi._send.closed is True
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._node_prompt_times == {}
+
+
+# --------------------------------------------------------------------------- #
 # Session ids at the stream boundary
 # --------------------------------------------------------------------------- #
 
@@ -126,6 +325,272 @@ async def test_invalid_session_id_is_rejected_without_invoking_the_handler(
     assert invoked == []
     assert server._sessions == {}
     assert server._node_prompt_times == {}
+
+
+# --------------------------------------------------------------------------- #
+# Attachment upload reservation and atomic validation
+# --------------------------------------------------------------------------- #
+
+
+async def test_attachment_upload_reserves_session_before_reading_chunks(tmp_path):
+    server = make_server(tmp_path)
+    invoked: list[str] = []
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    first = FakeBi()
+    first._recv = GatedRecv(
+        attachment_prompt_bytes(), attachment_chunk_bytes()
+    )
+    first_task = asyncio.create_task(server._serve_stream(first, NODE_A))
+    await asyncio.wait_for(first._recv.waiting.wait(), timeout=2)
+
+    chat_id = transport.make_chat_id(NODE_A, "default")
+    assert server.session_for(chat_id) is None
+    assert first.frames() == []
+    assert invoked == []
+
+    blocked = FakeBi(
+        attachment_prompt_bytes() + attachment_chunk_bytes()
+    )
+    await server._serve_stream(blocked, NODE_A)
+    assert blocked.frames() == [
+        {"type": "error", "message": transport.ERR_SESSION_BUSY}
+    ]
+    assert invoked == []
+
+    first._recv.release.set()
+    await asyncio.wait_for(first_task, timeout=2)
+    assert [frame["type"] for frame in first.frames()] == ["start", "done"]
+    assert invoked == ["hi"]
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        attachment_prompt_bytes() + attachment_chunk_bytes(data="YR=="),
+        attachment_prompt_bytes() + attachment_chunk_bytes(attachment_id="other"),
+        attachment_prompt_bytes() + attachment_chunk_bytes(data="YWI="),
+        attachment_prompt_bytes(),
+    ],
+)
+async def test_invalid_attachment_upload_is_atomic_and_releases_slot(
+    tmp_path, payload
+):
+    server = make_server(tmp_path)
+    invoked: list[str] = []
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    invalid = FakeBi(payload)
+    invalid._recv = EofRecv(payload)
+    await server._serve_stream(invalid, NODE_A)
+
+    assert invalid.frames() == [
+        {"type": "error", "message": transport.ERR_INVALID_ATTACHMENT}
+    ]
+    assert invalid._send.closed is True
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+
+    valid = FakeBi(
+        attachment_prompt_bytes() + attachment_chunk_bytes()
+    )
+    await server._serve_stream(valid, NODE_A)
+    assert [frame["type"] for frame in valid.frames()] == ["start", "done"]
+    assert invoked == ["hi"]
+
+
+async def test_cancelled_attachment_upload_releases_slot_without_a_session(
+    tmp_path,
+):
+    server = make_server(tmp_path)
+    invoked: list[str] = []
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    pending = FakeBi()
+    pending._recv = GatedRecv(
+        attachment_prompt_bytes(), attachment_chunk_bytes()
+    )
+    task = asyncio.create_task(server._serve_stream(pending, NODE_A))
+    await asyncio.wait_for(pending._recv.waiting.wait(), timeout=2)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pending.frames() == []
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+
+    valid = FakeBi(
+        attachment_prompt_bytes() + attachment_chunk_bytes()
+    )
+    await server._serve_stream(valid, NODE_A)
+    assert [frame["type"] for frame in valid.frames()] == ["start", "done"]
+    assert invoked == ["hi"]
+
+
+async def test_handler_receives_validated_attachments_in_declaration_order(tmp_path):
+    server = make_server(tmp_path)
+    received = []
+    prompt = json.dumps(
+        {
+            "type": "prompt",
+            "session_id": "default",
+            "text": "",
+            "attachments": [
+                {"id": "a1", "name": "a.txt", "mime": "text/plain", "size": 2},
+                {
+                    "id": "b2",
+                    "name": "b.txt",
+                    "mime": "text/plain",
+                    "size": 1,
+                },
+            ],
+        }
+    ).encode() + b"\n"
+
+    async def handler(session, text, attachments):
+        received.append((text, attachments))
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(
+        prompt
+        + attachment_chunk_bytes("b2", "Yw==")
+        + attachment_chunk_bytes("a1", "YWI=")
+    )
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert [frame["type"] for frame in bi.frames()] == ["start", "done"]
+    assert len(received) == 1
+    text, attachments = received[0]
+    assert text == ""
+    assert [
+        (
+            item.metadata.id,
+            item.metadata.name,
+            item.metadata.mime,
+            item.metadata.size,
+            item.data,
+        )
+        for item in attachments
+    ] == [
+        ("a1", "a.txt", "text/plain", 2, b"ab"),
+        ("b2", "b.txt", "text/plain", 1, b"c"),
+    ]
+
+
+async def test_trailing_attachment_frame_is_rejected_before_session_start(tmp_path):
+    server = make_server(tmp_path)
+    invoked = []
+
+    async def handler(session, text, attachments):
+        invoked.append((text, attachments))
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    payload = (
+        attachment_prompt_bytes()
+        + attachment_chunk_bytes()
+        + b'{"type":"done"}\n'
+    )
+    bi = FakeBi(payload)
+    bi._recv = EofRecv(payload)
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [
+        {"type": "error", "message": transport.ERR_INVALID_ATTACHMENT}
+    ]
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+
+
+async def test_text_prompt_supports_a_three_argument_handler(tmp_path):
+    server = make_server(tmp_path)
+    received = []
+
+    async def handler(session, text, attachments):
+        received.append((text, attachments))
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(prompt_bytes("legacy"))
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert [frame["type"] for frame in bi.frames()] == ["start", "done"]
+    assert received == [("legacy", ())]
+
+
+@pytest.mark.parametrize("handler_kind", ["two_arg", "keyword_only", "missing"])
+async def test_attachment_prompt_rejects_handler_without_third_positional_argument(
+    tmp_path, handler_kind
+):
+    server = make_server(tmp_path)
+    invoked = []
+
+    if handler_kind == "keyword_only":
+
+        async def handler(session, text, *, attachments=()):
+            invoked.append((text, attachments))
+            await session.finish()
+
+    elif handler_kind == "two_arg":
+
+        async def handler(session, text):
+            invoked.append(text)
+            await session.finish()
+
+    if handler_kind != "missing":
+        server.set_prompt_handler(handler)
+    bi = FakeBi(attachment_prompt_bytes() + attachment_chunk_bytes())
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert bi.frames() == [
+        {"type": "error", "message": transport.ERR_ATTACHMENT_REJECTED}
+    ]
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+
+
+async def test_legacy_text_prompt_ignores_trailing_bytes(tmp_path):
+    server = make_server(tmp_path)
+    invoked: list[str] = []
+
+    async def handler(session, text):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    bi = FakeBi(prompt_bytes("legacy") + b"not an attachment frame")
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert [frame["type"] for frame in bi.frames()] == ["start", "done"]
+    assert invoked == ["legacy"]
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
 
 
 # --------------------------------------------------------------------------- #

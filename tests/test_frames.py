@@ -128,6 +128,55 @@ def test_tool_frame_rejects_an_oversized_payload():
     assert transport.tool_frame("call_1", "tool", arguments) is None
 
 
+def test_alpn_and_hello_constants_are_stable():
+    assert transport.ALPN == b"iroh-channel/1"
+    assert transport.HELLO_PROTOCOL == 2
+    assert transport.HELLO_FEATURES == ("attachments",)
+
+
+def test_parse_valid_hello():
+    assert transport.parse_hello(b'{"type":"hello","protocol":2}\n') == {
+        "type": "hello",
+        "protocol": 2,
+        "features": ["attachments"],
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"not json\n",
+        b"[]\n",
+        b'{"type":"prompt","protocol":2}\n',
+        b'{"type":"hello"}\n',
+        b'{"type":"hello","protocol":1}\n',
+        b'{"type":"hello","protocol":3}\n',
+        b'{"type":"hello","protocol":"2"}\n',
+        b'{"type":"hello","protocol":true}\n',
+        b"\xff\n",
+    ],
+)
+def test_malformed_or_unsupported_hello_is_rejected(raw):
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_hello(raw)
+
+    assert excinfo.value.code == transport.ERR_INVALID_PROMPT
+
+
+def test_oversized_hello_is_rejected():
+    raw = (
+        b'{"type":"hello","protocol":2,"extra":"'
+        + b"x" * transport.MAX_PROMPT_BYTES
+        + b'"}'
+    )
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_hello(raw)
+
+    assert excinfo.value.code == transport.ERR_PROMPT_TOO_LARGE
+
+
 def test_error_constants_are_stable():
     assert transport.ERR_INVALID_PROMPT == "invalid_prompt"
     assert transport.ERR_PROMPT_TOO_LARGE == "prompt_too_large"
@@ -138,6 +187,9 @@ def test_error_constants_are_stable():
     assert transport.ERR_TOO_MANY_STREAMS == "too_many_streams"
     assert transport.ERR_RATE_LIMITED == "rate_limited"
     assert transport.ERR_RESPONSE_TOO_LARGE == "response_too_large"
+    assert transport.ERR_INVALID_ATTACHMENT == "invalid_attachment"
+    assert transport.ERR_ATTACHMENT_TOO_LARGE == "attachment_too_large"
+    assert transport.ERR_ATTACHMENT_REJECTED == "attachment_rejected"
     assert transport.ERROR_VALUES == frozenset(
         {
             "invalid_prompt",
@@ -149,8 +201,35 @@ def test_error_constants_are_stable():
             "too_many_streams",
             "rate_limited",
             "response_too_large",
+            "invalid_attachment",
+            "attachment_too_large",
+            "attachment_rejected",
         }
     )
+
+
+def test_attachment_errors_encode_as_distinct_stable_frames():
+    values = [
+        "invalid_attachment",
+        "attachment_too_large",
+        "attachment_rejected",
+        "invalid_prompt",
+        "prompt_too_large",
+        "timeout",
+        "internal_error",
+    ]
+    frames = [transport.error_frame(value) for value in values]
+
+    assert len(set(values)) == len(values)
+    assert [transport.encode_frame(frame) for frame in frames] == [
+        b'{"type":"error","message":"invalid_attachment"}\n',
+        b'{"type":"error","message":"attachment_too_large"}\n',
+        b'{"type":"error","message":"attachment_rejected"}\n',
+        b'{"type":"error","message":"invalid_prompt"}\n',
+        b'{"type":"error","message":"prompt_too_large"}\n',
+        b'{"type":"error","message":"timeout"}\n',
+        b'{"type":"error","message":"internal_error"}\n',
+    ]
 
 
 def test_parse_valid_prompt():
@@ -160,6 +239,209 @@ def test_parse_valid_prompt():
 
     assert prompt.session_id == "client-1"
     assert prompt.text == "hello"
+    assert prompt.attachments == ()
+
+
+def attachment_metadata(**overrides) -> dict:
+    metadata = {
+        "id": "a1",
+        "name": "error.png",
+        "mime": "image/png",
+        "size": 4,
+    }
+    metadata.update(overrides)
+    return metadata
+
+
+def prompt_with_attachments(attachments, text: str = "hi") -> bytes:
+    return json.dumps(
+        {"type": "prompt", "text": text, "attachments": attachments}
+    ).encode()
+
+
+def test_parse_prompt_with_attachment_metadata_in_declared_order():
+    prompt = transport.parse_prompt(
+        prompt_with_attachments(
+            [
+                attachment_metadata(),
+                attachment_metadata(
+                    id="doc-2", name="report.pdf", mime="application/pdf", size=9
+                ),
+            ]
+        )
+    )
+
+    assert [
+        (item.id, item.name, item.mime, item.size) for item in prompt.attachments
+    ] == [
+        ("a1", "error.png", "image/png", 4),
+        ("doc-2", "report.pdf", "application/pdf", 9),
+    ]
+
+
+def test_attachment_only_prompt_preserves_a_safe_unicode_name():
+    prompt = transport.parse_prompt(
+        prompt_with_attachments(
+            [attachment_metadata(name="ошибка 🚀.png")], text=""
+        )
+    )
+
+    assert prompt.text == ""
+    assert prompt.attachments[0].name == "ошибка 🚀.png"
+
+
+def test_attachment_metadata_accepts_exact_field_and_size_limits():
+    attachments = [
+        attachment_metadata(
+            id="a" * 64,
+            name="é" * 255,
+            mime="m" * 255,
+            size=10 * 1024 * 1024,
+        ),
+        attachment_metadata(
+            id="b",
+            name="b.bin",
+            mime="application/octet-stream",
+            size=10 * 1024 * 1024,
+        ),
+        attachment_metadata(
+            id="c",
+            name="c.bin",
+            mime="application/octet-stream",
+            size=5 * 1024 * 1024,
+        ),
+    ]
+
+    prompt = transport.parse_prompt(prompt_with_attachments(attachments))
+
+    assert len(prompt.attachments) == 3
+    assert sum(item.size for item in prompt.attachments) == 25 * 1024 * 1024
+    assert prompt.attachments[0].id == "a" * 64
+    assert prompt.attachments[0].name == "é" * 255
+    assert prompt.attachments[0].mime == "m" * 255
+
+
+def test_attachment_count_limit_accepts_ten_and_rejects_eleven():
+    attachments = [
+        attachment_metadata(id=f"a{index}", size=1) for index in range(10)
+    ]
+    assert len(
+        transport.parse_prompt(prompt_with_attachments(attachments)).attachments
+    ) == 10
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(
+            prompt_with_attachments(
+                attachments + [attachment_metadata(id="a10", size=1)]
+            )
+        )
+
+    assert excinfo.value.code == "attachment_too_large"
+
+
+def test_attachment_per_file_size_limit():
+    limit = 10 * 1024 * 1024
+    assert transport.parse_prompt(
+        prompt_with_attachments([attachment_metadata(size=limit)])
+    ).attachments[0].size == limit
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(
+            prompt_with_attachments([attachment_metadata(size=limit + 1)])
+        )
+
+    assert excinfo.value.code == "attachment_too_large"
+
+
+def test_attachment_total_size_limit():
+    limit = 25 * 1024 * 1024
+    attachments = [
+        attachment_metadata(id="a", size=10 * 1024 * 1024),
+        attachment_metadata(id="b", size=10 * 1024 * 1024),
+        attachment_metadata(id="c", size=5 * 1024 * 1024),
+    ]
+    assert sum(
+        item.size
+        for item in transport.parse_prompt(
+            prompt_with_attachments(attachments)
+        ).attachments
+    ) == limit
+
+    attachments[-1]["size"] += 1
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(prompt_with_attachments(attachments))
+
+    assert excinfo.value.code == "attachment_too_large"
+
+
+@pytest.mark.parametrize(
+    "attachments",
+    [
+        None,
+        {},
+        "a1",
+        [],
+        [None],
+        [{}],
+        [attachment_metadata(id=None)],
+        [attachment_metadata(id="")],
+        [attachment_metadata(id="a" * 65)],
+        [attachment_metadata(id="a.b")],
+        [attachment_metadata(id="é")],
+        [attachment_metadata(name=None)],
+        [attachment_metadata(name="")],
+        [attachment_metadata(name="x" * 256)],
+        [attachment_metadata(name=".")],
+        [attachment_metadata(name="..")],
+        [attachment_metadata(name="dir/file.png")],
+        [attachment_metadata(name="dir\\file.png")],
+        [attachment_metadata(name="file\n.png")],
+        [attachment_metadata(name="file\x00.png")],
+        [attachment_metadata(mime=None)],
+        [attachment_metadata(mime="")],
+        [attachment_metadata(mime="m" * 256)],
+        [attachment_metadata(mime="text/plain\n")],
+        [attachment_metadata(mime="text/plain\x7f")],
+        [attachment_metadata(size=None)],
+        [attachment_metadata(size=True)],
+        [attachment_metadata(size=False)],
+        [attachment_metadata(size=0)],
+        [attachment_metadata(size=-1)],
+        [attachment_metadata(size=1.0)],
+        [attachment_metadata(size="1")],
+        [attachment_metadata(), attachment_metadata()],
+    ],
+)
+def test_malformed_attachment_metadata_is_rejected(attachments):
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(prompt_with_attachments(attachments))
+
+    assert excinfo.value.code == "invalid_attachment"
+
+
+@pytest.mark.parametrize("missing", ["id", "name", "mime", "size"])
+def test_attachment_metadata_requires_every_field(missing):
+    metadata = attachment_metadata()
+    del metadata[missing]
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(prompt_with_attachments([metadata]))
+
+    assert excinfo.value.code == "invalid_attachment"
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        (b'{"type":"prompt","text":""}\n', "invalid_prompt"),
+        (b'{"type":"prompt","text":"","attachments":[]}\n', "invalid_attachment"),
+    ],
+)
+def test_empty_text_requires_nonempty_valid_attachments(raw, code):
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(raw)
+
+    assert excinfo.value.code == code
 
 
 @pytest.mark.parametrize(

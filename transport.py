@@ -8,6 +8,8 @@ Hermes gateway adapter lives in ``gateway_adapter.py``.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import inspect
 import json
 import logging
@@ -17,6 +19,7 @@ import re
 import stat
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,15 +29,23 @@ from urllib.parse import urlsplit, urlunsplit
 logger = logging.getLogger(__name__)
 
 ALPN = b"iroh-channel/1"
+HELLO_PROTOCOL = 2
+HELLO_FEATURES = ("attachments",)
 DEFAULT_SESSION_ID = "default"
 
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_DELTA_BYTES = 16 * 1024
 MAX_TOOL_FRAME_BYTES = 16 * 1024
 MAX_METADATA_BYTES = 4096
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
+ATTACHMENT_CLIENT_CHUNK_BYTES = 36 * 1024
 PROMPT_READ_CHUNK = 4096
 
 PROMPT_TIMEOUT = 30.0
+ATTACHMENT_IDLE_TIMEOUT = 30.0
+ATTACHMENT_UPLOAD_TIMEOUT = 120.0
 DEFAULT_TURN_TIMEOUT = 600.0
 MIN_TURN_TIMEOUT = 1.0
 MAX_TURN_TIMEOUT = 86400.0
@@ -60,6 +71,9 @@ ERR_INTERNAL = "internal_error"
 ERR_TOO_MANY_STREAMS = "too_many_streams"
 ERR_RATE_LIMITED = "rate_limited"
 ERR_RESPONSE_TOO_LARGE = "response_too_large"
+ERR_INVALID_ATTACHMENT = "invalid_attachment"
+ERR_ATTACHMENT_TOO_LARGE = "attachment_too_large"
+ERR_ATTACHMENT_REJECTED = "attachment_rejected"
 
 ERROR_VALUES = frozenset(
     {
@@ -72,6 +86,9 @@ ERROR_VALUES = frozenset(
         ERR_TOO_MANY_STREAMS,
         ERR_RATE_LIMITED,
         ERR_RESPONSE_TOO_LARGE,
+        ERR_INVALID_ATTACHMENT,
+        ERR_ATTACHMENT_TOO_LARGE,
+        ERR_ATTACHMENT_REJECTED,
     }
 )
 
@@ -81,6 +98,7 @@ MAX_KEY_READ_BYTES = SECRET_KEY_BYTES + 1
 
 _NODE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _SESSION_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$")
+_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DISABLED_RELAY_VALUES = frozenset({"disabled", "off", "none"})
 
 
@@ -733,9 +751,24 @@ class Allowlist:
 
 
 @dataclass(frozen=True)
+class Attachment:
+    id: str
+    name: str
+    mime: str
+    size: int
+
+
+@dataclass(frozen=True)
+class AttachmentData:
+    metadata: Attachment
+    data: bytes
+
+
+@dataclass(frozen=True)
 class Prompt:
     session_id: str
     text: str
+    attachments: tuple[Attachment, ...] = ()
 
 
 def encode_frame(frame: dict) -> bytes:
@@ -825,6 +858,98 @@ def error_frame(message: str) -> dict:
     return {"type": "error", "message": message}
 
 
+def parse_hello(raw: bytes) -> dict:
+    if len(raw) > MAX_PROMPT_BYTES:
+        raise PromptError(ERR_PROMPT_TOO_LARGE, "hello exceeds the size limit")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PromptError(ERR_INVALID_PROMPT, "hello is not valid UTF-8") from exc
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        raise PromptError(ERR_INVALID_PROMPT, "hello is not valid JSON") from exc
+    if not isinstance(payload, dict) or payload.get("type") != "hello":
+        raise PromptError(ERR_INVALID_PROMPT, 'hello type must be "hello"')
+    protocol = payload.get("protocol")
+    if type(protocol) is not int or protocol != HELLO_PROTOCOL:
+        raise PromptError(ERR_INVALID_PROMPT, "unsupported hello protocol")
+    return {
+        "type": "hello",
+        "protocol": HELLO_PROTOCOL,
+        "features": list(HELLO_FEATURES),
+    }
+
+
+def _contains_control_characters(value: str) -> bool:
+    return any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)
+
+
+def _parse_attachments(value: Any) -> tuple[Attachment, ...]:
+    if not isinstance(value, list) or not value:
+        raise PromptError(
+            ERR_INVALID_ATTACHMENT, "attachments must be a non-empty array"
+        )
+    if len(value) > MAX_ATTACHMENTS:
+        raise PromptError(
+            ERR_ATTACHMENT_TOO_LARGE, "too many attachments declared"
+        )
+
+    attachments: list[Attachment] = []
+    seen_ids: set[str] = set()
+    total_size = 0
+    for item in value:
+        if not isinstance(item, dict):
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT, "attachment metadata must be an object"
+            )
+        attachment_id = item.get("id")
+        name = item.get("name")
+        mime = item.get("mime")
+        size = item.get("size")
+        if not isinstance(attachment_id, str) or not _ATTACHMENT_ID_RE.fullmatch(
+            attachment_id
+        ):
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment id")
+        if attachment_id in seen_ids:
+            raise PromptError(ERR_INVALID_ATTACHMENT, "duplicate attachment id")
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= 255
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or _contains_control_characters(name)
+        ):
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment name")
+        if (
+            not isinstance(mime, str)
+            or not 1 <= len(mime) <= 255
+            or _contains_control_characters(mime)
+        ):
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment MIME type")
+        if type(size) is not int or size <= 0:
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment size")
+        if size > MAX_ATTACHMENT_BYTES:
+            raise PromptError(
+                ERR_ATTACHMENT_TOO_LARGE, "attachment exceeds the per-file size limit"
+            )
+        total_size += size
+        if total_size > MAX_ATTACHMENT_TOTAL_BYTES:
+            raise PromptError(
+                ERR_ATTACHMENT_TOO_LARGE, "attachments exceed the total size limit"
+            )
+        seen_ids.add(attachment_id)
+        attachments.append(
+            Attachment(id=attachment_id, name=name, mime=mime, size=size)
+        )
+    return tuple(attachments)
+
+
 def parse_prompt(raw: bytes) -> Prompt:
     if len(raw) > MAX_PROMPT_BYTES:
         raise PromptError(ERR_PROMPT_TOO_LARGE, "prompt exceeds the size limit")
@@ -844,9 +969,17 @@ def parse_prompt(raw: bytes) -> Prompt:
         raise PromptError(ERR_INVALID_PROMPT, "prompt must be a JSON object")
     if payload.get("type") != "prompt":
         raise PromptError(ERR_INVALID_PROMPT, 'prompt type must be "prompt"')
+    attachments = (
+        _parse_attachments(payload["attachments"])
+        if "attachments" in payload
+        else ()
+    )
     body = payload.get("text")
-    if not isinstance(body, str) or body == "":
-        raise PromptError(ERR_INVALID_PROMPT, "prompt text must be a non-empty string")
+    if not isinstance(body, str) or (body == "" and not attachments):
+        raise PromptError(
+            ERR_INVALID_PROMPT,
+            "prompt text must be a string and non-empty without attachments",
+        )
     session_id = payload.get("session_id", DEFAULT_SESSION_ID)
     if session_id is None:
         session_id = DEFAULT_SESSION_ID
@@ -859,7 +992,164 @@ def parse_prompt(raw: bytes) -> Prompt:
             ERR_INVALID_PROMPT,
             "session_id must match ^(?!.*\\.\\.)[A-Za-z0-9_.-]{1,128}$",
         )
-    return Prompt(session_id=session_id, text=body)
+    return Prompt(session_id=session_id, text=body, attachments=attachments)
+
+
+class LineReader:
+    """Read bounded lines without discarding bytes after the first newline."""
+
+    def __init__(self, recv: Any) -> None:
+        self._recv = recv
+        self._buffer = bytearray()
+
+    async def read_line(
+        self,
+        *,
+        limit: int = MAX_PROMPT_BYTES,
+        timeout: float = PROMPT_TIMEOUT,
+        empty_error: str = ERR_INVALID_PROMPT,
+        require_newline: bool = False,
+    ) -> bytes:
+        async def _read() -> bytes:
+            while True:
+                newline = self._buffer.find(b"\n")
+                if newline >= 0:
+                    if newline > limit:
+                        raise PromptError(
+                            ERR_PROMPT_TOO_LARGE, "line exceeds the size limit"
+                        )
+                    line = bytes(self._buffer[:newline])
+                    del self._buffer[: newline + 1]
+                    return line
+                if len(self._buffer) > limit:
+                    raise PromptError(
+                        ERR_PROMPT_TOO_LARGE, "line exceeds the size limit"
+                    )
+                chunk = await self._recv.read(PROMPT_READ_CHUNK)
+                if not chunk:
+                    if not self._buffer:
+                        raise PromptError(empty_error, "stream ended before a line")
+                    if require_newline:
+                        raise PromptError(
+                            empty_error, "stream ended before a line terminator"
+                        )
+                    line = bytes(self._buffer)
+                    self._buffer.clear()
+                    return line
+                self._buffer.extend(chunk)
+
+        try:
+            return await asyncio.wait_for(_read(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
+
+    async def ensure_eof(self, *, timeout: float) -> None:
+        async def _read() -> None:
+            if self._buffer:
+                raise PromptError(
+                    ERR_INVALID_ATTACHMENT,
+                    "data follows the completed attachment set",
+                )
+            if not await self._recv.read(PROMPT_READ_CHUNK):
+                return
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT,
+                "data follows the completed attachment set",
+            )
+
+        try:
+            await asyncio.wait_for(_read(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
+
+
+async def read_attachment_line(
+    reader: LineReader,
+    deadline: float,
+    *,
+    limit: int = MAX_PROMPT_BYTES,
+    idle_timeout: float = ATTACHMENT_IDLE_TIMEOUT,
+) -> bytes:
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise PromptError(ERR_TIMEOUT, "attachment upload deadline exceeded")
+    return await reader.read_line(
+        limit=limit,
+        timeout=min(idle_timeout, remaining),
+        empty_error=ERR_INVALID_ATTACHMENT,
+        require_newline=True,
+    )
+
+
+async def finish_attachment_upload(
+    reader: LineReader,
+    deadline: float,
+    *,
+    idle_timeout: float = ATTACHMENT_IDLE_TIMEOUT,
+) -> None:
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise PromptError(ERR_TIMEOUT, "attachment upload deadline exceeded")
+    await reader.ensure_eof(timeout=min(idle_timeout, remaining))
+
+
+def parse_attachment_chunk(raw: bytes) -> tuple[str, bytes]:
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+    if len(raw) > MAX_PROMPT_BYTES:
+        raise PromptError(ERR_PROMPT_TOO_LARGE, "attachment line exceeds the size limit")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment chunk") from exc
+    if not isinstance(payload, dict) or payload.get("type") != "attachment":
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment frame type")
+    attachment_id = payload.get("id")
+    if not isinstance(attachment_id, str) or not _ATTACHMENT_ID_RE.fullmatch(
+        attachment_id
+    ):
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment id")
+    data = payload.get("data")
+    if not isinstance(data, str) or not data:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment data")
+    try:
+        encoded = data.encode("ascii")
+        decoded = base64.b64decode(encoded, validate=True)
+    except (UnicodeEncodeError, ValueError, binascii.Error) as exc:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment base64") from exc
+    if not decoded or base64.b64encode(decoded) != encoded:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "non-canonical attachment base64")
+    return attachment_id, decoded
+
+
+async def assemble_attachments(
+    reader: LineReader,
+    attachments: tuple[Attachment, ...],
+    deadline: float,
+) -> tuple[AttachmentData, ...]:
+    if not attachments:
+        return ()
+    by_id = {item.id: item for item in attachments}
+    buffers = {item.id: bytearray() for item in attachments}
+    completed: set[str] = set()
+    while len(completed) < len(attachments):
+        raw = await read_attachment_line(reader, deadline)
+        attachment_id, data = parse_attachment_chunk(raw)
+        if attachment_id not in by_id or attachment_id in completed:
+            raise PromptError(ERR_INVALID_ATTACHMENT, "unknown or completed attachment id")
+        buffer = buffers[attachment_id]
+        if len(buffer) + len(data) > by_id[attachment_id].size:
+            raise PromptError(ERR_INVALID_ATTACHMENT, "attachment exceeds declared size")
+        buffer.extend(data)
+        if len(buffer) == by_id[attachment_id].size:
+            completed.add(attachment_id)
+    await finish_attachment_upload(reader, deadline)
+    return tuple(
+        AttachmentData(metadata=item, data=bytes(buffers.pop(item.id)))
+        for item in attachments
+    )
 
 
 async def read_prompt_line(
@@ -868,32 +1158,7 @@ async def read_prompt_line(
     limit: int = MAX_PROMPT_BYTES,
     timeout: float = PROMPT_TIMEOUT,
 ) -> bytes:
-    async def _read() -> bytes:
-        buffer = bytearray()
-        while True:
-            chunk = await recv.read(PROMPT_READ_CHUNK)
-            if not chunk:
-                if not buffer:
-                    raise PromptError(ERR_INVALID_PROMPT, "prompt stream is empty")
-                return bytes(buffer)
-            newline = chunk.find(b"\n")
-            if newline >= 0:
-                buffer.extend(chunk[:newline])
-                if len(buffer) > limit:
-                    raise PromptError(
-                        ERR_PROMPT_TOO_LARGE, "prompt line exceeds the size limit"
-                    )
-                return bytes(buffer)
-            buffer.extend(chunk)
-            if len(buffer) > limit:
-                raise PromptError(
-                    ERR_PROMPT_TOO_LARGE, "prompt line exceeds the size limit"
-                )
-
-    try:
-        return await asyncio.wait_for(_read(), timeout=timeout)
-    except asyncio.TimeoutError as exc:
-        raise PromptError(ERR_TIMEOUT, "prompt was not received in time") from exc
+    return await LineReader(recv).read_line(limit=limit, timeout=timeout)
 
 
 def chunk_text(text: str, limit: int = MAX_DELTA_BYTES) -> list[str]:
@@ -1143,6 +1408,9 @@ class StreamSession:
         return self.terminal
 
 
+PromptHandler = Callable[..., Awaitable[None]]
+
+
 class ChannelServer:
     """Iroh endpoint, accept loop, and per-stream session registry."""
 
@@ -1152,9 +1420,7 @@ class ChannelServer:
         key_store: Optional[NodeKeyStore] = None,
         allowlist: Optional[Allowlist] = None,
         relay: Optional[RelayConfig] = None,
-        prompt_handler: Optional[
-            Callable[[StreamSession, str], Awaitable[None]]
-        ] = None,
+        prompt_handler: Optional[PromptHandler] = None,
         on_session_end: Optional[Callable[[StreamSession], None]] = None,
         bind_addr: Optional[str] = None,
         preset: Any = None,
@@ -1204,6 +1470,7 @@ class ChannelServer:
         self._connection_tasks: set[asyncio.Task] = set()
         self._stream_tasks: set[asyncio.Task] = set()
         self._sessions: dict[str, StreamSession] = {}
+        self._upload_reservations: set[str] = set()
         self._active_connections = 0
         self._active_streams = 0
         self._node_streams: dict[str, int] = {}
@@ -1223,9 +1490,7 @@ class ChannelServer:
     def ticket(self) -> Optional[str]:
         return self._ticket if self._endpoint is not None else None
 
-    def set_prompt_handler(
-        self, handler: Callable[[StreamSession, str], Awaitable[None]]
-    ) -> None:
+    def set_prompt_handler(self, handler: PromptHandler) -> None:
         self.prompt_handler = handler
 
     def session_for(self, chat_id: str) -> Optional[StreamSession]:
@@ -1301,6 +1566,7 @@ class ChannelServer:
             )
             self._node_streams.clear()
             self._node_prompt_times.clear()
+            self._upload_reservations.clear()
             self.rejection_count = 0
             self._suppressed_rejections = 0
             self._last_rejection_log = 0.0
@@ -1383,6 +1649,7 @@ class ChannelServer:
                 await asyncio.gather(*pending, return_exceptions=True)
             self._connection_tasks.clear()
             self._stream_tasks.clear()
+            self._upload_reservations.clear()
             self._active_connections = 0
             self._active_streams = 0
             self._node_streams.clear()
@@ -1575,14 +1842,28 @@ class ChannelServer:
             await self._send_error(send, ERR_UNAUTHORIZED)
             return
         recv = bi_stream.recv()
+        reader = LineReader(recv)
         try:
-            raw = await read_prompt_line(
-                recv,
+            raw = await reader.read_line(
                 limit=self.max_prompt_bytes,
                 timeout=self.prompt_timeout,
             )
         except PromptError as exc:
             await self._send_error(send, exc.code)
+            return
+        prompt_received_at = asyncio.get_running_loop().time()
+        try:
+            hello = parse_hello(raw)
+        except PromptError as exc:
+            if exc.code != ERR_INVALID_PROMPT:
+                await self._send_error(send, exc.code)
+                return
+        else:
+            try:
+                await send.write_all(encode_frame(hello))
+                await send.finish()
+            except Exception:
+                pass
             return
         try:
             prompt = parse_prompt(raw)
@@ -1597,9 +1878,36 @@ class ChannelServer:
             return
         chat_id = make_chat_id(remote_id, prompt.session_id)
         existing = self._sessions.get(chat_id)
-        if existing is not None and not existing.terminal:
+        if (
+            existing is not None and not existing.terminal
+        ) or chat_id in self._upload_reservations:
             await self._send_error(send, ERR_SESSION_BUSY)
             return
+        attachment_data: tuple[AttachmentData, ...] = ()
+        if prompt.attachments:
+            self._upload_reservations.add(chat_id)
+            try:
+                try:
+                    attachment_data = await assemble_attachments(
+                        reader,
+                        prompt.attachments,
+                        prompt_received_at + ATTACHMENT_UPLOAD_TIMEOUT,
+                    )
+                except PromptError as exc:
+                    await self._send_error(send, exc.code)
+                    return
+            finally:
+                self._upload_reservations.discard(chat_id)
+        handler = self.prompt_handler
+        if prompt.attachments:
+            if handler is None:
+                await self._send_error(send, ERR_ATTACHMENT_REJECTED)
+                return
+            try:
+                inspect.signature(handler).bind(None, "", ())
+            except (TypeError, ValueError):
+                await self._send_error(send, ERR_ATTACHMENT_REJECTED)
+                return
         session = StreamSession(
             send,
             node_id=remote_id,
@@ -1611,12 +1919,13 @@ class ChannelServer:
         self._sessions[chat_id] = session
         try:
             await session.start()
-            handler = self.prompt_handler
             if handler is None:
                 await session.fail(ERR_INTERNAL)
                 return
             handler_task = asyncio.create_task(
-                self._run_handler(handler, session, prompt.text)
+                self._run_handler(
+                    handler, session, prompt.text, attachment_data
+                )
             )
             stopped_task = asyncio.create_task(self._watch_send_stopped(send))
             finished_task = asyncio.create_task(session.finished.wait())
@@ -1690,12 +1999,21 @@ class ChannelServer:
 
     async def _run_handler(
         self,
-        handler: Callable[[StreamSession, str], Awaitable[None]],
+        handler: PromptHandler,
         session: StreamSession,
         text: str,
+        attachments: tuple[AttachmentData, ...],
     ) -> None:
         try:
-            await handler(session, text)
+            if attachments:
+                await handler(session, text, attachments)
+            else:
+                try:
+                    inspect.signature(handler).bind(session, text, attachments)
+                except (TypeError, ValueError):
+                    await handler(session, text)
+                else:
+                    await handler(session, text, attachments)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -368,7 +368,7 @@ a breaking change requires a new ALPN.
 | --- | --- |
 | ALPN | `iroh-channel/1` |
 | Transport | QUIC over Iroh, one endpoint per agent |
-| Streams | One bidirectional stream per prompt/response exchange |
+| Streams | One bidirectional stream per hello probe or prompt/response exchange |
 | Framing | UTF-8 JSON Lines: one JSON object per line, one trailing `\n` per frame |
 | Serialization | Compact JSON: `separators=(",", ":")`, non-ASCII preserved as UTF-8 |
 
@@ -379,6 +379,30 @@ code if it does not match.
 A connection is closed before any stream is read when the remote node id is not
 in the effective allowlist.
 
+### Protocol-2 capability hello
+
+Protocol 2 uses a JSON capability probe without changing ALPN. A client opens a
+dedicated bidirectional stream, sends one hello line, and finishes its write side:
+
+```json
+{"type":"hello","protocol":2}
+```
+
+An attachment-capable server replies with one line and finishes its response side:
+
+```json
+{"type":"hello","protocol":2,"features":["attachments"]}
+```
+
+The hello stream creates no conversation, emits no `start`, and invokes no agent.
+Do not reuse it for a prompt. Open a separate stream for the actual turn. Legacy
+text-only clients need no hello.
+
+A malformed or unsupported hello receives
+`{"type":"error","message":"invalid_prompt"}`. Only that reply from a hello probe
+indicates a pre-protocol-2 server; `unauthorized`, `rate_limited`, `timeout`, and
+transport failures must not be treated as capability absence.
+
 ### Frame types
 
 Every frame is a JSON object with a `type` field. Receivers ignore unknown fields
@@ -386,7 +410,10 @@ for forward compatibility.
 
 | Type | Direction | Fields |
 | --- | --- | --- |
-| `prompt` | client → server | `type`: `"prompt"`, `text`: non-empty string, `session_id`: optional string |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `2` |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `2`, `features`: `["attachments"]` |
+| `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
+| `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
 | `tool` | server → client | `type`: `"tool"`, `id`: tool-call id when available, `name`: tool name, `arguments`: JSON object, `truncated`: optional `true` |
 | `delta` | server → client | `type`: `"delta"`, `content`: string chunk of response text |
@@ -413,7 +440,12 @@ The client sends exactly one prompt per stream, as the first line:
 {"type":"prompt","session_id":"default","text":"Summarize the changelog"}
 ```
 
-- `text` must be a non-empty string. It is sent verbatim as the user turn.
+- `text` must be a string. It is sent verbatim as the user turn. It must be
+  non-empty unless `attachments` contains at least one file.
+- `attachments` is optional. When present it contains 1–10 metadata objects;
+  follow the prompt with attachment chunks on the same stream as described in
+  [Attachment prompts](#attachment-prompts). Omitting it preserves the legacy
+  text-only request byte-for-byte.
 - `session_id` is optional. Absent, `null`, blank, or whitespace-only values
   become `default`. A non-blank value must match
   `^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$`: ASCII letters, digits, `_`, `.`, and `-`,
@@ -422,14 +454,78 @@ The client sends exactly one prompt per stream, as the first line:
   within the client's node id; use a stable per-conversation value to resume a
   conversation across reconnects. An invalid value yields `invalid_prompt` before
   a session is created.
-- The prompt line is capped at 64 KiB (64 * 1024 bytes) before its trailing
-  newline. A longer line yields `{"type":"error","message":"prompt_too_large"}`.
-- The client must send the newline (or close its send side) to finish the
-  prompt. Bytes after the first newline are ignored; the stream is thereafter a
-  response channel.
+- The hello, prompt, and attachment lines are each capped at 64 KiB (65,536 bytes)
+  before their trailing newline. A longer line yields
+  `{"type":"error","message":"prompt_too_large"}`.
+- The client must send the newline (or close its send side) to finish the prompt
+  line. For a text-only prompt, bytes after the first newline are ignored and the
+  stream is thereafter a response channel. For an attachment prompt, only
+  `attachment` chunk objects may follow the prompt line on that same stream.
 
 The server waits 30 seconds for the prompt line, then fails the stream with
 `timeout`.
+
+### Attachment prompts
+
+After a protocol-2 hello succeeds, open a new stream and send a prompt whose
+metadata declares each file. For example, this declares a six-byte UTF-8 text
+file whose contents are `hello!`:
+
+```json
+{"type":"prompt","session_id":"default","text":"Read this note","attachments":[{"id":"notes_1","name":"notes.txt","mime":"text/plain","size":6}]}
+```
+
+On the **same stream**, send one or more attachment lines, then finish the write
+side after all files are complete:
+
+```json
+{"type":"attachment","id":"notes_1","data":"aGVsbG8h"}
+```
+
+Each metadata field is required:
+
+| Field | Validation |
+| --- | --- |
+| `attachments` | Array of 1–10 objects; an empty array is invalid |
+| `id` | Unique string matching `[A-Za-z0-9_-]{1,64}` |
+| `name` | Display-only basename of 1–255 characters; no `/`, `\`, control characters, or the values `.` and `..`; safe Unicode names are preserved |
+| `mime` | String of 1–255 characters with no control characters |
+| `size` | Positive integer in bytes, not a boolean, at most 10 MiB per file; declared total at most 25 MiB |
+
+Malformed metadata receives `invalid_attachment`. More than 10 files, a declared
+per-file size above 10 MiB, or a declared total above 25 MiB receives
+`attachment_too_large`. Names are display metadata, never filesystem paths.
+
+Chunk rules:
+
+- Split raw file bytes into chunks of at most **36 KiB**. Encode each chunk
+  independently as canonical RFC 4648 standard base64: the standard alphabet,
+  required `=` padding, no whitespace, and no URL-safe substitutions. Decoding
+  and canonical re-encoding must reproduce the exact `data` string.
+- Every chunk must decode to at least one byte. A 36 KiB raw chunk remains below
+  the 64 KiB JSON-line cap after base64 encoding.
+- Chunks for different ids may be interleaved. The server concatenates decoded
+  bytes per id in arrival order and accepts a file only at exactly its declared
+  size. The resulting files retain declaration order for Hermes media staging.
+- Unknown ids, a chunk for an already-complete file, excess bytes, missing files,
+  too few bytes, a non-`attachment` frame after the prompt, or EOF before every
+  file is complete receive `invalid_attachment` when a response can still be
+  written. No partial upload reaches the agent.
+- Upload completion has a **120-second total deadline from receipt of the prompt
+  line** and a **30-second idle deadline between chunks**. Either deadline yields
+  `timeout` and discards partial bytes.
+
+The `(node id, session_id)` slot is reserved before chunk reading, so a concurrent
+prompt for that pair receives `session_busy`. The server validates the complete
+set before creating session state, emitting `start`, or invoking the handler.
+Hermes stages files sequentially with their declared display names and MIME
+values. PNG, JPEG, GIF, and WebP are offered as image media; other files remain
+document media. A media refusal or cache failure after `start` produces
+`attachment_rejected`, no partial media event, and no `done`.
+
+Attachments belong to the current user turn only. Replies still use the ordinary
+streamed plain-text `delta` frames; the server does not send files or images back
+to the client.
 
 ### Response sequence
 
@@ -611,12 +707,18 @@ without repair.
 
 | Limit | Value |
 | --- | --- |
-| Prompt line | 64 KiB |
+| Hello, prompt, or attachment JSON line | 64 KiB (65,536 bytes) |
 | Delta frame content | 16 KiB |
 | Tool frame | 16 KiB |
 | Response content per turn | 4 MiB (`HERMES_IROH_MAX_RESPONSE_BYTES`) |
 | Response metadata per `done` frame | 4096 bytes |
+| Attachments per prompt | 10 |
+| Attachment size | 10 MiB per file |
+| Declared attachment total | 25 MiB |
+| Client raw attachment chunk | 36 KiB |
 | Prompt read timeout | 30 s |
+| Attachment upload total deadline | 120 s from prompt receipt |
+| Attachment inter-chunk idle deadline | 30 s |
 | Turn timeout | 600 s (`HERMES_IROH_TURN_TIMEOUT`) |
 | Pending incoming handshakes | 32 (`HERMES_IROH_MAX_PENDING_HANDSHAKES`) |
 | Concurrent connections | 64 |
@@ -642,8 +744,9 @@ permanently stopping the accept loop.
 
 ### One in-flight prompt per session
 
-A node id plus session id identifies one conversation. A second prompt for a
-conversation that already has an in-flight prompt receives:
+A node id plus session id identifies one conversation. The slot includes the
+attachment upload period. A second prompt for a conversation that already has an
+in-flight prompt or incomplete upload receives:
 
 ```json
 {"type":"error","message":"session_busy"}
@@ -656,15 +759,59 @@ Different session ids, or different node ids, run concurrently.
 
 | Value | Meaning |
 | --- | --- |
-| `invalid_prompt` | The first line is not a JSON object, is not type `prompt`, has empty or non-string `text`, has a non-string `session_id`, or has a `session_id` outside the accepted grammar |
-| `prompt_too_large` | The prompt line exceeded 64 KiB |
-| `session_busy` | Another prompt is already in flight for this node id and session id |
-| `timeout` | The prompt did not arrive within 30 s, or the turn produced no terminal frame within the turn timeout |
+| `invalid_prompt` | Malformed JSON or object, an unsupported hello, a text-only prompt with empty or non-string `text`, a non-string `session_id`, or a `session_id` outside the accepted grammar |
+| `invalid_attachment` | Malformed attachment metadata or chunks, non-canonical base64, unknown or duplicate-complete ids, missing files, size mismatch, an unexpected frame after an attachment prompt, or EOF before completion |
+| `attachment_too_large` | More than 10 attachments, a declared file above 10 MiB, or a declared total above 25 MiB |
+| `attachment_rejected` | Transport validation succeeded, but Hermes refused to stage the media or media caching failed; no partial media event or `done` is sent |
+| `prompt_too_large` | A hello, prompt, or attachment line exceeded 64 KiB |
+| `session_busy` | Another prompt or attachment upload is already in flight for this node id and session id |
+| `timeout` | The prompt did not arrive within 30 s, an attachment upload exceeded its total or idle deadline, or the turn produced no terminal frame within the turn timeout |
 | `unauthorized` | The node's allowlist entry was removed before the stream started; no prompt is read and no Hermes event is created |
 | `internal_error` | Unclassified failure; no internal detail is sent |
 | `too_many_streams` | The per-connection, total, or per-node concurrent-stream limit was reached |
 | `rate_limited` | The node exceeded `HERMES_IROH_MAX_PROMPTS_PER_MINUTE`; no turn starts |
 | `response_too_large` | The assistant response exceeded `HERMES_IROH_MAX_RESPONSE_BYTES`; forwarding stopped after one terminal error |
+
+### Client/server compatibility
+
+ALPN remains `iroh-channel/1` for every combination. The JSON hello feature probe
+is additive; legacy text prompt bytes and response frames are unchanged.
+
+| Client | Server | Behavior |
+| --- | --- | --- |
+| Legacy text-only | Attachment-capable | Existing text prompts work without a hello exchange |
+| Protocol-2 | Attachment-capable | Hello advertises `attachments`; text and attachment turns work |
+| Protocol-2 | Pre-protocol-2 | Hello returns `invalid_prompt`; disable attachments, continue text on a separate stream, and show an actionable server-update notice if an attachment was requested |
+| Legacy text-only | Pre-protocol-2 | Existing text behavior is unchanged |
+
+A new client must not interpret hello `unauthorized`, `rate_limited`, `timeout`,
+or a transport failure as an old server. See [Rollout and rollback](#rollout-and-rollback)
+for the server-first release order.
+
+### Rollout and rollback
+
+1. Release and deploy the attachment-capable server plugin first. Confirm its
+   protocol-2 hello advertises `attachments`.
+2. Keep existing text clients in place. Legacy text-only clients remain
+   compatible and need no hello exchange.
+3. Release the desktop client only after the server deployment is confirmed.
+
+If a new client's hello receives `invalid_prompt`, it must disable attachment
+sending and continue with text on a separate prompt stream. When the user tried
+to attach a file, show an actionable server-update notice such as:
+
+> Attachments are unavailable on this server. Update the Hermes Iroh Channel
+> server plugin to the minimum version in its release notes, or continue with
+> text.
+
+Do not show that fallback for `unauthorized`, `rate_limited`, `timeout`, or a
+transport failure.
+
+Rollback requires no data migration. Reverting the server leaves text-only
+clients compatible; a new client sees the old-server hello fallback, disables
+attachments, and shows the update notice above. Already-cached media remains
+governed by Hermes cache retention. Attachments require the advertised minimum
+server version.
 
 ### Close behavior
 
@@ -734,9 +881,11 @@ async def main(ticket: str) -> None:
 asyncio.run(main("<ticket from /iroh_info>"))
 ```
 
-Sequence: dial by ticket → `open_bi` → send one `prompt` line → read `start`,
-`tool`/`delta`…, terminal frame → close the stream. The client may close as soon
-as it has the terminal frame.
+Sequence for this legacy text-only example: dial by ticket → `open_bi` → send one
+`prompt` line → read `start`, `tool`/`delta`…, terminal frame → close the stream. The
+client may close as soon as it has the terminal frame. An attachment-capable client
+first completes the hello probe on its own stream, then opens a separate stream for
+the metadata prompt and its attachment chunks.
 
 ### Session keying
 
@@ -840,8 +989,10 @@ revocation confirmation.
 - **Streaming.** Assistant text is forwarded as the gateway produces it, as
   append-only deltas. A non-streamed reply arrives as a single delta followed by
   `done`.
-- **No attachments.** Images, audio, and files are not transferred in either
-  direction. The agent's platform hint tells it not to claim otherwise.
+- **Inbound attachments only.** Users can send images and files for the current
+  turn, and Hermes stages them for that turn. Replies remain streamed plain text.
+  The plugin does not deliver assistant files or images to the user, and its
+  platform hint says not to claim otherwise.
 - **No typing indicators.** `send_typing` is a no-op.
 - **No editing or deletion.** `delete_message` returns `False`; edits are
   interpreted as stream progress, not as message mutations.
@@ -888,6 +1039,22 @@ part.
 
 If the script stops after pushing, the commit and tag are already on the
 remote; create the release for that tag in the GitHub UI.
+
+### Attachment release notes
+
+The attachment-capable release notes must identify inbound image and file
+attachments and state the first released plugin version that accepts protocol-2
+attachments on this exact line:
+
+`Minimum attachment-capable server plugin: v<actual released version>`
+
+Release automation remains the source of truth. Replace the placeholder only
+with the actual released attachment-capable version after its tag exists; do not
+guess a future version, copy the checkout's unreleased version, or publish the
+placeholder. This guidance intentionally has no numeric minimum before that
+release exists. Release and rollback notes must also state that text-only
+clients remain compatible and attachments require the advertised minimum server
+version.
 
 ## Tests
 

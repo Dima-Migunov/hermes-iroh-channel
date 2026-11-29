@@ -37,6 +37,16 @@ def test_manifest_declares_required_fields():
     assert "description: " in text
 
 
+def test_manifest_advertises_inbound_attachments():
+    text = MANIFEST.read_text(encoding="utf-8")
+    description = " ".join(
+        text.split("description: >", 1)[1].split("author:", 1)[0].lower().split()
+    )
+
+    assert "inbound image and file attachments" in description
+    assert "plain text" in description
+
+
 def test_manifest_declares_present_tool():
     text = MANIFEST.read_text(encoding="utf-8")
 

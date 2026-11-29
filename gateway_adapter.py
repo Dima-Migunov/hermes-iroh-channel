@@ -44,9 +44,11 @@ logger = logging.getLogger(__name__)
 PLATFORM_NAME = "iroh"
 PLATFORM_LABEL = "Iroh"
 PLATFORM_HINT = (
-    "You are chatting over an Iroh peer-to-peer channel. Replies are streamed "
-    "incrementally as plain text. Markdown is rendered literally and attachments "
-    "are not supported: never claim to send files or images."
+    "You are chatting over an Iroh peer-to-peer channel. The user can send images "
+    "and files for the current turn; attachments are available to you. Replies are "
+    "streamed incrementally as plain text. Markdown is rendered literally. "
+    "Assistant-to-user file delivery is not supported: never claim to send files or "
+    "images."
 )
 INTERACTIVE_PLATFORM_HINT = (
     "\n\nWhen you need a decision or input from the user, call `present` to render "
@@ -55,6 +57,7 @@ INTERACTIVE_PLATFORM_HINT = (
     "`⟨answer⟩` is the user's answer to the last presented block."
 )
 SEGMENT_SEPARATOR = "\n\n"
+IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
 def _platform_hint(present_available: bool) -> str:
@@ -1898,14 +1901,67 @@ async def deliver_message(
         service.release_tool_tracking(session.chat_id)
 
 
+async def _stage_attachments(
+    attachments: tuple[transport.AttachmentData, ...],
+) -> tuple[str, ...]:
+    from gateway.platforms.base import cache_media_bytes_async
+
+    staged = []
+    for attachment in attachments:
+        metadata = attachment.metadata
+        if metadata.mime in IMAGE_MIME_TYPES:
+            cached = await cache_media_bytes_async(
+                attachment.data,
+                filename=metadata.name,
+                mime_type=metadata.mime,
+                default_kind="image",
+            )
+            if cached is None or not cached.path:
+                raise ValueError("Hermes rejected attachment")
+            staged.append(cached.path)
+        else:
+            from gateway.platforms.base import cache_document_from_bytes_async
+
+            path = await cache_document_from_bytes_async(
+                attachment.data, filename=metadata.name
+            )
+            if not path:
+                raise ValueError("Hermes rejected attachment")
+            staged.append(path)
+    return tuple(staged)
+
+
 def build_prompt_handler(
     service: ChannelService, adapter: Any, event_factory: Callable[..., Any]
-) -> Callable[[transport.StreamSession, str], Any]:
+) -> transport.PromptHandler:
     async def _on_prompt(
-        session: transport.StreamSession, text: str
+        session: transport.StreamSession,
+        text: str,
+        attachments: tuple[transport.AttachmentData, ...] = (),
     ) -> None:
         source = _stream_source(adapter, session)
-        event = event_factory(text=text, source=source)
+        if attachments:
+            try:
+                staged = await _stage_attachments(attachments)
+            except Exception as exc:
+                logger.debug(
+                    "iroh attachment staging failed: %s", type(exc).__name__
+                )
+                await session.fail(transport.ERR_ATTACHMENT_REJECTED)
+                return
+            from gateway.platforms.base import MessageType
+
+            event = event_factory(
+                text=text,
+                source=source,
+                media_urls=list(staged),
+                media_types=[item.metadata.mime for item in attachments],
+                media_filenames=[item.metadata.name for item in attachments],
+                message_type=MessageType.TEXT,
+                media_text_inlined=[],
+            )
+        else:
+            event = event_factory(text=text, source=source)
         service.router.reset(session.chat_id)
         service.release_tool_tracking(session.chat_id)
 

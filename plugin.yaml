@@ -7,8 +7,10 @@ provides_hooks:
   - pre_tool_call
 version: 1.5.1
 description: >
-  Peer-to-peer Iroh channel for Hermes Agent. Clients dial the node by ticket and
-  exchange newline-delimited JSON frames over an authenticated QUIC connection.
+  Peer-to-peer Iroh channel for Hermes Agent with inbound image and file
+  attachments. Clients dial the node by ticket and exchange newline-delimited
+  JSON frames over an authenticated QUIC connection. Replies are streamed as
+  plain text.
 author: iroh-channel contributors
 tags:
   - platform

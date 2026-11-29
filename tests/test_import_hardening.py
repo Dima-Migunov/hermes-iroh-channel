@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import importlib.util
 import sys
@@ -17,6 +18,23 @@ def load_module(name: str, path: Path):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     return spec, module
+
+
+def test_transport_import_does_not_depend_on_hermes(monkeypatch):
+    real_import = builtins.__import__
+
+    def reject_hermes_imports(name, *args, **kwargs):
+        if name.split(".", 1)[0] in {"gateway", "gateway_adapter", "iroh"}:
+            raise AssertionError(f"transport imported {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_hermes_imports)
+    spec, module = load_module("_transport_without_hermes", ROOT / "transport.py")
+    monkeypatch.setitem(sys.modules, spec.name, module)
+
+    spec.loader.exec_module(module)
+
+    assert module.ALPN == b"iroh-channel/1"
 
 
 def test_gateway_adapter_refuses_a_shadowing_transport(
