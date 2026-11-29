@@ -4190,6 +4190,14 @@ def test_platform_hint_with_present_describes_turn_boundary_and_answer_marker():
         gateway_adapter.PLATFORM_HINT + gateway_adapter.INTERACTIVE_PLATFORM_HINT
     )
     assert "`present`" in hint
+    assert "every question" in hint.lower()
+    assert "never ask" in hint.lower()
+    assert "`RadioGroup`" in hint
+    assert "`Select`" in hint
+    assert "`Form`" in hint
+    assert "explicit options" in hint.lower()
+    assert "submit `Button`" in hint
+    assert "numbered options" in hint.lower()
     assert "end your turn" in hint.lower()
     assert "do not wait" in hint.lower()
     assert "⟨answer⟩" in hint

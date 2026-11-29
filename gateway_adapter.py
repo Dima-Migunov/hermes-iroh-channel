@@ -51,10 +51,13 @@ PLATFORM_HINT = (
     "images."
 )
 INTERACTIVE_PLATFORM_HINT = (
-    "\n\nWhen you need a decision or input from the user, call `present` to render "
-    "an interactive block instead of asking in prose. End your turn after the "
-    "call; do not wait for an answer in the same turn. A prompt beginning with "
-    "`⟨answer⟩` is the user's answer to the last presented block."
+    "\n\nEvery question to the user must go through the `present` tool; never ask "
+    "a question in prose. For a question with choices, present a `RadioGroup`, "
+    "`Select`, or `Form` with explicit options and a submit `Button`. Never ask a "
+    "prose question that lists numbered options while `present` is available. "
+    "End your turn after the call; do not wait for an answer in the same turn. "
+    "A prompt beginning with `⟨answer⟩` is the user's answer to the last "
+    "presented block."
 )
 SEGMENT_SEPARATOR = "\n\n"
 IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
