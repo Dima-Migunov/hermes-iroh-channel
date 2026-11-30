@@ -863,7 +863,7 @@ async def test_oversized_arguments_are_bounded_and_marked_truncated(tmp_path):
 
     tool = next(frame for frame in send.frames() if frame["type"] == "tool")
     assert tool["truncated"] is True
-    assert len(transport.encode_frame(tool)) <= transport.MAX_TOOL_FRAME_BYTES
+    assert len(transport.encode_frame(tool)) <= transport.MAX_UI_FRAME_BYTES
 
 
 async def test_present_progress_line_emits_tool_frame(tmp_path):
@@ -887,6 +887,7 @@ async def test_present_progress_line_emits_tool_frame(tmp_path):
         "type": "tool",
         "id": "call_present",
         "name": "present",
+        "mode": "present",
         "arguments": arguments,
     }
     assert frames[2] == {"type": "delta", "content": progress}
@@ -902,7 +903,7 @@ async def test_oversized_present_arguments_are_truncated_without_logging_values(
     arguments = {
         "content": "Presenting a decision",
         "components": [
-            {"type": "text", "content": private_value * 8} for _ in range(64)
+            {"type": "text", "content": private_value * 200} for _ in range(64)
         ],
     }
     adapter.gateway_runner = FakeRunner(
@@ -922,7 +923,7 @@ async def test_oversized_present_arguments_are_truncated_without_logging_values(
         "components": "[truncated]",
     }
     assert tool["truncated"] is True
-    assert len(transport.encode_frame(tool)) <= transport.MAX_TOOL_FRAME_BYTES
+    assert len(transport.encode_frame(tool)) <= transport.MAX_UI_FRAME_BYTES
     assert frames[2] == {"type": "delta", "content": progress}
     assert private_value not in caplog.text
 
@@ -1934,19 +1935,19 @@ def test_present_arguments_keep_nested_component_payloads():
 
 def test_present_combined_overflow_preserves_component_tree():
     components = [{"type": "text", "content": "component stays" * 500}]
-    arguments = {"content": "x" * 8000, "components": components}
+    arguments = {"content": "x" * (260 * 1024), "components": components}
 
     bounded, truncated = gateway_adapter._bound_tool_arguments(
         arguments, "present"
     )
 
     assert bounded["components"] == components
-    assert bounded["content"] == "[truncated]"
+    assert bounded["content"] == "x" * (200 * 1024) + "…"
     assert truncated is True
-    assert gateway_adapter._json_size(bounded) <= gateway_adapter.TOOL_ARG_MAX_BYTES
+    assert gateway_adapter._json_size(bounded) <= gateway_adapter.TOOL_ARG_UI_MAX_BYTES
 
 
-@pytest.mark.parametrize("wrappers,truncated", [(7, False), (8, True)])
+@pytest.mark.parametrize("wrappers,truncated", [(13, False), (14, True)])
 def test_present_arguments_bound_tree_depth(wrappers, truncated):
     node = {"content": "leaf"}
     for _ in range(wrappers):
@@ -1964,7 +1965,10 @@ def test_present_arguments_bound_tree_depth(wrappers, truncated):
         assert bounded == arguments
 
 
-@pytest.mark.parametrize("length,truncated", [(8 * 1024, False), (8 * 1024 + 1, True)])
+@pytest.mark.parametrize(
+    "length,truncated",
+    [(200 * 1024, False), (200 * 1024 + 1, True)],
+)
 def test_present_arguments_bound_component_strings(length, truncated):
     text = "x" * length
     arguments = {"components": [{"content": text}]}
@@ -1976,12 +1980,12 @@ def test_present_arguments_bound_component_strings(length, truncated):
     result = bounded["components"][0]["content"]
     assert marked is truncated
     if truncated:
-        assert result == "x" * (8 * 1024) + "…"
+        assert result == "x" * (200 * 1024) + "…"
     else:
         assert result == text
 
 
-@pytest.mark.parametrize("count,truncated", [(32, False), (33, True)])
+@pytest.mark.parametrize("count,truncated", [(256, False), (257, True)])
 def test_present_arguments_bound_component_keys(count, truncated):
     props = {f"field_{index}": index for index in range(count)}
     arguments = {"components": [{"props": props}]}
@@ -1992,10 +1996,10 @@ def test_present_arguments_bound_component_keys(count, truncated):
 
     result = bounded["components"][0]["props"]
     assert marked is truncated
-    assert len(result) == min(count, 32)
+    assert len(result) == min(count, 256)
 
 
-@pytest.mark.parametrize("count,truncated", [(64, False), (65, True)])
+@pytest.mark.parametrize("count,truncated", [(256, False), (257, True)])
 def test_present_arguments_bound_component_items(count, truncated):
     arguments = {
         "components": [
@@ -2008,13 +2012,13 @@ def test_present_arguments_bound_component_items(count, truncated):
     )
 
     assert marked is truncated
-    assert len(bounded["components"]) == min(count, 64)
+    assert len(bounded["components"]) == min(count, 256)
 
 
 def test_present_arguments_enforce_total_encoded_limit():
     arguments = {
         "components": [
-            {"type": "text", "content": "x" * 300} for _ in range(64)
+            {"type": "text", "content": "x" * 5000} for _ in range(256)
         ]
     }
 
@@ -2024,7 +2028,7 @@ def test_present_arguments_enforce_total_encoded_limit():
 
     assert bounded == {"components": "[truncated]"}
     assert truncated is True
-    assert gateway_adapter._json_size(bounded) <= 15 * 1024
+    assert gateway_adapter._json_size(bounded) <= gateway_adapter.TOOL_ARG_UI_MAX_BYTES
 
 
 def test_present_arguments_redact_secret_keys_and_values():
@@ -3958,7 +3962,7 @@ async def test_info_survives_unreadable_key_and_still_reports_facts(
     assert "node id: unavailable" in text
     assert "endpoint: not running" in text
     assert "ticket: unavailable" in text
-    assert "alpn: iroh-channel/1" in text
+    assert "alpn: iroh-channel/2" in text
     assert "allowlist entries: 0" in text
     assert f"state dir: {state_dir}" in text.splitlines()
     assert "hint:" in text
@@ -4183,24 +4187,17 @@ def test_platform_hint_without_present_describes_inbound_attachments():
     assert "⟨answer⟩" not in hint
 
 
-def test_platform_hint_with_present_describes_turn_boundary_and_answer_marker():
+def test_platform_hint_with_ui_names_all_three_tools_and_same_turn():
     hint = gateway_adapter._platform_hint(True)
 
-    assert hint == (
-        gateway_adapter.PLATFORM_HINT + gateway_adapter.INTERACTIVE_PLATFORM_HINT
-    )
+    assert hint.startswith(gateway_adapter.PLATFORM_HINT)
     assert "`present`" in hint
-    assert "every question" in hint.lower()
-    assert "never ask" in hint.lower()
-    assert "`RadioGroup`" in hint
-    assert "`Select`" in hint
-    assert "`Form`" in hint
-    assert "explicit options" in hint.lower()
-    assert "submit `Button`" in hint
-    assert "numbered options" in hint.lower()
-    assert "end your turn" in hint.lower()
-    assert "do not wait" in hint.lower()
+    assert "`prompt_user`" in hint
+    assert "`render_spec`" in hint
+    assert "same turn" in hint.lower()
     assert "⟨answer⟩" in hint
+    assert "legacy" in hint.lower()
+    assert "end the turn" not in hint.lower()
 
 
 def test_present_schema_describes_compact_component_payload():
@@ -4219,7 +4216,7 @@ def test_present_schema_describes_compact_component_payload():
     assert components["type"] == "array"
     assert components["minItems"] == 1
     assert components["items"] != {"type": "object"}
-    for term in ("card", "text", "table", "chart", "form", "button", "15 kib"):
+    for term in ("display-only", "generative-ui", "ui frame limit"):
         assert term in description
 
 
@@ -4262,12 +4259,18 @@ def test_present_tool_registration_uses_iroh_toolset():
     ctx = FakeToolContext()
 
     assert iroh_tools.register_tools(ctx) is True
-    assert len(ctx.tool_registrations) == 1
-    registration = ctx.tool_registrations[0]
-    assert registration["name"] == "present"
-    assert registration["toolset"] == "iroh"
-    assert registration["schema"] is iroh_tools.PRESENT_TOOL_SCHEMA
-    assert registration["handler"] is iroh_tools._present
+    assert [item["name"] for item in ctx.tool_registrations] == [
+        "present",
+        "prompt_user",
+        "render_spec",
+    ]
+    registrations = {item["name"]: item for item in ctx.tool_registrations}
+    assert registrations["present"]["schema"] is iroh_tools.PRESENT_TOOL_SCHEMA
+    assert registrations["present"]["toolset"] == "iroh"
+    assert registrations["present"]["handler"] is iroh_tools._present
+    assert registrations["present"]["is_async"] is False
+    assert registrations["prompt_user"]["is_async"] is True
+    assert registrations["render_spec"]["is_async"] is True
 
 
 @pytest.mark.parametrize("args", [None, {}, {"components": []}])

@@ -17,8 +17,10 @@ import logging
 import math
 import os
 import re
+import secrets
 import threading
 import time
+import types
 from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -50,23 +52,21 @@ PLATFORM_HINT = (
     "Assistant-to-user file delivery is not supported: never claim to send files or "
     "images."
 )
-INTERACTIVE_PLATFORM_HINT = (
-    "\n\nEvery question to the user must go through the `present` tool; never ask "
-    "a question in prose. For a question with choices, present a `RadioGroup`, "
-    "`Select`, or `Form` with explicit options and a submit `Button`. Never ask a "
-    "prose question that lists numbered options while `present` is available. "
-    "End your turn after the call; do not wait for an answer in the same turn. "
-    "A prompt beginning with `⟨answer⟩` is the user's answer to the last "
-    "presented block."
-)
 SEGMENT_SEPARATOR = "\n\n"
 IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
-def _platform_hint(present_available: bool) -> str:
-    if present_available:
-        return PLATFORM_HINT + INTERACTIVE_PLATFORM_HINT
-    return PLATFORM_HINT
+def _platform_hint(ui_available: bool) -> str:
+    if not ui_available:
+        return PLATFORM_HINT
+    try:
+        from . import tools as iroh_tools
+    except ImportError:
+        import tools as iroh_tools
+    guidance = iroh_tools.ui_guidance()
+    if not guidance:
+        return PLATFORM_HINT
+    return PLATFORM_HINT + SEGMENT_SEPARATOR + guidance
 
 METADATA_SCHEMA = 1
 METADATA_STRING_MAX = 256
@@ -79,10 +79,20 @@ TOOL_ARG_STRING_MAX = 2048
 TOOL_ARG_KEYS_MAX = 24
 TOOL_ARG_ITEMS_MAX = 24
 TOOL_ARG_DEPTH_MAX = 4
-TOOL_ARG_UI_STRING_MAX = 8 * 1024
-TOOL_ARG_UI_KEYS_MAX = 32
-TOOL_ARG_UI_ITEMS_MAX = 64
-TOOL_ARG_UI_DEPTH_MAX = 10
+TOOL_ARG_UI_MAX_BYTES = 250 * 1024
+TOOL_ARG_UI_STRING_MAX = 200 * 1024
+TOOL_ARG_UI_KEYS_MAX = 256
+TOOL_ARG_UI_ITEMS_MAX = 256
+TOOL_ARG_UI_DEPTH_MAX = 16
+UI_TOOL_NAMES = frozenset({"present", "prompt_user", "render_spec"})
+UI_RESPONSE_FOR_MODE = {
+    "prompt_user": "answer",
+    "render_spec": "spec_validation",
+}
+UI_REQUEST_ID_MAX = 128
+UI_TOOL_CALL_ID_MAX = 256
+UI_PENDING_MAX_PER_STREAM = 8
+UI_PENDING_TIMEOUT = 300.0
 TOOL_MATCH_PREFIX = 24
 TOOL_MATCH_MIN = 8
 TOOL_ANNOUNCED_MAX = 256
@@ -343,6 +353,9 @@ class ResponseRouter:
         return True
 
 
+PendingUICall = Any  # plain object: stream, session, ids, mode, future
+
+
 class ChannelService:
     """Process-wide transport owner shared by the adapter and commands."""
 
@@ -362,6 +375,9 @@ class ChannelService:
         self._pending_tools: dict[str, deque] = {}
         self._pending_lock = threading.Lock()
         self._history_cache: dict[str, tuple[list, tuple, list[dict]]] = {}
+        self._ui_sessions: dict[str, transport.StreamSession] = {}
+        self._pending_ui: dict[tuple, PendingUICall] = {}
+        self._pending_ui_lock = threading.Lock()
 
     @classmethod
     def get(cls) -> "ChannelService":
@@ -561,6 +577,269 @@ class ChannelService:
             else:
                 self._pending_tools.pop(session_id, None)
 
+    def bind_ui_session(self, session: transport.StreamSession) -> None:
+        """Make the active stream discoverable by its Hermes session id."""
+        self._ui_sessions[session.chat_id] = session
+
+    def find_ui_session(
+        self, session_id: str
+    ) -> Optional[transport.StreamSession]:
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        session = self._ui_sessions.get(session_id)
+        if session is not None:
+            return session
+        if self.server is not None:
+            return self.server.session_for(session_id)
+        return None
+
+    def claim_tool_call(
+        self, session_id: str, tool_name: str, tool_call_id: str = ""
+    ) -> Optional[dict]:
+        """Claim one captured pre-execution call for a UI handler."""
+        with self._pending_lock:
+            queue = self._pending_tools.get(session_id)
+            if not queue:
+                return None
+            for record in queue:
+                if record.get("name") != tool_name:
+                    continue
+                if tool_call_id and record.get("id") != tool_call_id:
+                    continue
+                queue.remove(record)
+                if not queue:
+                    self._pending_tools.pop(session_id, None)
+                return record
+        return None
+
+    def ui_call_count(self, session: transport.StreamSession) -> int:
+        with self._pending_ui_lock:
+            return sum(
+                1 for pending in self._pending_ui.values()
+                if pending.session is session
+            )
+
+    def begin_ui_call(
+        self,
+        session: transport.StreamSession,
+        hermes_session_id: str,
+        tool_call_id: str,
+        mode: str,
+    ) -> Optional[PendingUICall]:
+        """Register one bounded pending call; None when the stream cap is hit."""
+        if mode not in UI_RESPONSE_FOR_MODE:
+            return None
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            return None
+        if self.ui_call_count(session) >= UI_PENDING_MAX_PER_STREAM:
+            return None
+        request_id = secrets.token_hex(16)
+        pending = types.SimpleNamespace(
+            session=session,
+            hermes_session_id=hermes_session_id,
+            request_id=request_id,
+            tool_call_id=tool_call_id,
+            mode=mode,
+            response_type=UI_RESPONSE_FOR_MODE[mode],
+            future=asyncio.get_running_loop().create_future(),
+        )
+        key = (id(session), request_id, tool_call_id)
+        with self._pending_ui_lock:
+            self._pending_ui[key] = pending
+        return pending
+
+    def resolve_ui_response(
+        self, session: transport.StreamSession, frame: dict
+    ) -> bool:
+        """Resolve exactly one matching pending call; duplicates are ignored."""
+        request_id = frame.get("request_id")
+        tool_call_id = frame.get("tool_call_id")
+        response_type = frame.get("response_type")
+        if not isinstance(request_id, str) or not request_id:
+            return False
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            return False
+        key = (id(session), request_id, tool_call_id)
+        with self._pending_ui_lock:
+            pending = self._pending_ui.get(key)
+            if pending is None or pending.session is not session:
+                return False
+            if pending.response_type != response_type:
+                return False
+            if pending.future.done():
+                self._pending_ui.pop(key, None)
+                return False
+            self._pending_ui.pop(key, None)
+        pending.future.set_result(frame.get("payload"))
+        if not session.terminal:
+            asyncio.create_task(
+                session.emit_tool_result(
+                    pending.request_id,
+                    pending.tool_call_id,
+                    pending.mode,
+                )
+            )
+        return True
+
+    def finish_ui_call(
+        self,
+        pending: PendingUICall,
+        result: Any,
+    ) -> None:
+        key = (id(pending.session), pending.request_id, pending.tool_call_id)
+        with self._pending_ui_lock:
+            self._pending_ui.pop(key, None)
+        if not pending.future.done():
+            pending.future.set_result(result)
+
+    def cancel_session_ui_calls(
+        self, session: transport.StreamSession
+    ) -> None:
+        with self._pending_ui_lock:
+            keys = [
+                key for key, pending in self._pending_ui.items()
+                if pending.session is session
+            ]
+            pendings = [self._pending_ui.pop(key) for key in keys]
+        for pending in pendings:
+            if not pending.future.done():
+                pending.future.set_result(
+                    {"ok": False, "error": "cancelled"}
+                )
+
+    def cancel_all_ui_calls(self) -> None:
+        with self._pending_ui_lock:
+            pendings = list(self._pending_ui.values())
+            self._pending_ui.clear()
+        for pending in pendings:
+            if not pending.future.done():
+                pending.future.set_result(
+                    {"ok": False, "error": "cancelled"}
+                )
+
+    def _ui_call_context(
+        self, mode: str, arguments: dict, context: dict
+    ) -> Optional[tuple[transport.StreamSession, str, dict]]:
+        session_id = context.get("session_id") or ""
+        session = self.find_ui_session(session_id)
+        if session is None or session.terminal or session.cancelled:
+            return None
+        requested_id = context.get("tool_call_id") or ""
+        record = self.claim_tool_call(session_id, mode, requested_id)
+        if record is not None:
+            call_id = record.get("id") or requested_id
+            arguments = record.get("arguments") or arguments
+        else:
+            call_id = requested_id
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        return session, call_id, arguments
+
+    async def present_ui(self, arguments: dict, context: dict) -> None:
+        """Announce one display-only UI call once; never waits."""
+        resolved = self._ui_call_context("present", arguments, context)
+        if resolved is None:
+            return
+        session, call_id, arguments = resolved
+        key = f"id:{call_id}"
+        if not self.mark_tool_announced(session.chat_id, key):
+            return
+        prepared = _bound_tool_arguments(arguments, "present")
+        if prepared is None:
+            return
+        bounded, _truncated = prepared
+        await session.emit_tool(call_id, "present", bounded, mode="present")
+
+    async def wait_ui_call(
+        self, mode: str, arguments: dict, context: dict
+    ) -> str:
+        """Announce and await one same-turn UI response as a tool result."""
+        resolved = self._ui_call_context(mode, arguments, context)
+        if resolved is None:
+            return json.dumps(
+                {"ok": False, "error": "no_active_stream"}, separators=(",", ":")
+            )
+        session, call_id, arguments = resolved
+        key = f"id:{call_id}"
+        if not self.mark_tool_announced(session.chat_id, key):
+            return json.dumps(
+                {"ok": False, "error": "duplicate_call"}, separators=(",", ":")
+            )
+        prepared = _bound_tool_arguments(arguments, mode)
+        if prepared is None:
+            return json.dumps(
+                {"ok": False, "error": "invalid_arguments"}, separators=(",", ":")
+            )
+        bounded, _truncated = prepared
+        pending = self.begin_ui_call(
+            session, context.get("session_id") or session.chat_id, call_id, mode
+        )
+        if pending is None:
+            return json.dumps(
+                {"ok": False, "error": "too_many_pending"}, separators=(",", ":")
+            )
+        announced = await session.emit_tool(
+            call_id,
+            mode,
+            bounded,
+            mode=mode,
+            request_id=pending.request_id,
+        )
+        if not announced:
+            self.finish_ui_call(pending, None)
+            return json.dumps(
+                {"ok": False, "error": "frame_rejected"}, separators=(",", ":")
+            )
+        await session.emit_tool_wait(pending.request_id, call_id, mode)
+        try:
+            payload = await asyncio.wait_for(
+                asyncio.shield(pending.future), timeout=UI_PENDING_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            self.finish_ui_call(pending, None)
+            return json.dumps(
+                {"ok": False, "error": "timeout"}, separators=(",", ":")
+            )
+        except asyncio.CancelledError:
+            self.finish_ui_call(pending, None)
+            raise
+        if not isinstance(payload, dict):
+            return json.dumps(
+                {"ok": False, "error": "cancelled"}, separators=(",", ":")
+            )
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return json.dumps(
+                {"ok": False, "error": "invalid_response"},
+                separators=(",", ":"),
+            )
+        if len(encoded.encode("utf-8")) > TOOL_ARG_UI_MAX_BYTES:
+            return json.dumps(
+                {"ok": False, "error": "response_too_large"},
+                separators=(",", ":"),
+            )
+        return encoded
+
+    async def announce_ui_tool(
+        self,
+        session: transport.StreamSession,
+        tool_call_id: str,
+        name: str,
+        arguments: dict,
+        mode: str,
+        request_id: str = "",
+    ) -> bool:
+        return await session.emit_tool(
+            tool_call_id,
+            name,
+            arguments,
+            mode=mode,
+            request_id=request_id,
+        )
+
     async def start(self) -> transport.ChannelServer:
         if self._lifecycle_lock is None:
             self._lifecycle_lock = asyncio.Lock()
@@ -578,6 +857,7 @@ class ChannelService:
                 max_prompts_per_minute=limits.max_prompts_per_minute,
                 max_response_bytes=limits.max_response_bytes,
             )
+            server.on_ui_response = self.resolve_ui_response
             await server.start()
             self.server = server
             return server
@@ -586,6 +866,7 @@ class ChannelService:
         if self._lifecycle_lock is None:
             self._lifecycle_lock = asyncio.Lock()
         async with self._lifecycle_lock:
+            self.cancel_all_ui_calls()
             server, self.server = self.server, None
             if server is not None:
                 await server.stop()
@@ -597,6 +878,8 @@ class ChannelService:
             else None
         )
         if current is None or current is session:
+            self.cancel_session_ui_calls(session)
+            self._ui_sessions.pop(session.chat_id, None)
             self.router.release(session.chat_id)
             self.release_tool_tracking(session.chat_id)
 
@@ -1303,7 +1586,8 @@ def _bound_tool_arguments(
     if not isinstance(arguments, Mapping):
         return None
     preserved = frozenset({"file"}) if tool_name == "read_file" else frozenset()
-    ui_mode = tool_name == "present"
+    ui_mode = tool_name in UI_TOOL_NAMES
+    limit = TOOL_ARG_UI_MAX_BYTES if ui_mode else TOOL_ARG_MAX_BYTES
     truncated = [False]
     bounded = _bound_tool_value(
         arguments, 0, truncated, preserved, ui_mode=ui_mode
@@ -1315,7 +1599,7 @@ def _bound_tool_arguments(
             size = _json_size(bounded[key])
         except (TypeError, ValueError):
             return None
-        if size > TOOL_ARG_MAX_BYTES:
+        if size > limit:
             bounded[key] = "[truncated]"
             truncated[0] = True
     while bounded:
@@ -1323,7 +1607,7 @@ def _bound_tool_arguments(
             total = _json_size(bounded)
         except (TypeError, ValueError):
             return None
-        if total <= TOOL_ARG_MAX_BYTES:
+        if total <= limit:
             break
         if (
             ui_mode
@@ -1687,6 +1971,10 @@ def collect_tool_frames(
     seen_keys: set[str] = set()
     seen_content: set[str] = set()
     for record in (*pending_records, *history_records):
+        # prompt_user/render_spec announce themselves from their handlers; a
+        # display-only present may still arrive with a progress line.
+        if record.get("name") in ("prompt_user", "render_spec"):
+            continue
         key = _tool_call_key(record)
         content_key = record.get("content_key") or _tool_call_content_key(record)
         if not key or key in seen_keys or content_key in seen_content:
@@ -1789,14 +2077,15 @@ def collect_tool_frames(
             reason="bounded",
             truncated=truncated,
         )
-        frames.append(
-            {
-                "id": str(record["id"])[:128],
-                "name": record["name"],
-                "arguments": arguments,
-                "truncated": truncated,
-            }
-        )
+        frame = {
+            "id": str(record["id"])[:128],
+            "name": record["name"],
+            "arguments": arguments,
+            "truncated": truncated,
+        }
+        if record["name"] == "present":
+            frame["mode"] = "present"
+        frames.append(frame)
     return frames
 
 
@@ -1869,6 +2158,14 @@ async def deliver_message(
                 name,
                 dict(arguments),
                 truncated=bool(frame.get("truncated")),
+                mode=frame.get("mode") if isinstance(frame.get("mode"), str) else None,
+                title=frame.get("title") if isinstance(frame.get("title"), str) else None,
+                display=frame.get("display") if isinstance(frame.get("display"), str) else None,
+                request_id=(
+                    frame.get("request_id")
+                    if isinstance(frame.get("request_id"), str)
+                    else None
+                ),
             )
             emitted_frames += 1
     if delta:
@@ -1967,6 +2264,7 @@ def build_prompt_handler(
             event = event_factory(text=text, source=source)
         service.router.reset(session.chat_id)
         service.release_tool_tracking(session.chat_id)
+        service.bind_ui_session(session)
 
         async def _flush_before_fail(message: str) -> str | None:
             if message not in (transport.ERR_INTERNAL, transport.ERR_TIMEOUT):
@@ -2164,7 +2462,8 @@ def register(ctx: Any) -> None:
             raise ImportError(
                 "refusing to load tools from outside the plugin directory"
             ) from None
-    present_available = iroh_tools.register_tools(ctx)
+    iroh_tools.configure(service)
+    ui_available = iroh_tools.register_tools(ctx)
 
     def _remember_tool_call(**kwargs: Any) -> None:
         """Observer-only ``pre_tool_call`` hook: keep full args for a later line."""
@@ -2210,7 +2509,7 @@ def register(ctx: Any) -> None:
         "adapter_factory": _adapter_factory,
         "check_fn": _check_requirements,
         "validate_config": _validate_config,
-        "platform_hint": _platform_hint(present_available),
+        "platform_hint": _platform_hint(ui_available),
         "max_message_length": 0,
         "emoji": "\U0001f517",
         "install_hint": (

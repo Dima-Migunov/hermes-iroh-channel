@@ -67,12 +67,12 @@ def test_present_parameters_are_valid_draft_2020_12_schema():
     Draft202012Validator.check_schema(PRESENT_TOOL_SCHEMA["parameters"])
 
 
-def test_present_description_names_the_component_vocabulary():
+def test_present_description_names_the_generated_contract():
     description = PRESENT_TOOL_SCHEMA["description"].lower()
 
-    for name in COMPONENT_NAMES:
-        assert name.lower() in description
-    assert "15 kib" in description
+    assert "display-only" in description
+    assert "generative-ui" in description
+    assert "ui frame limit" in description
 
 
 @pytest.mark.parametrize("component", VALID_COMPONENTS, ids=COMPONENT_NAMES)

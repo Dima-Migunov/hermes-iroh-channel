@@ -49,7 +49,6 @@ def frame_lines(text: str) -> list[str]:
 def test_readme_exists_and_documents_alpn():
     text = readme_text()
 
-    assert "iroh-channel/1" in text
     assert transport.ALPN.decode() in text
 
 
@@ -64,17 +63,17 @@ def test_documented_frame_examples_are_single_line_objects():
 
 
 def test_documented_hello_examples_match_the_codec():
-    lines = json_lines(section(readme_text(), "### Protocol-2 capability hello"))
+    lines = json_lines(section(readme_text(), "### Protocol-3 capability hello"))
 
     assert lines == [
-        '{"type":"hello","protocol":2}',
-        '{"type":"hello","protocol":2,"features":["attachments"]}',
+        '{"type":"hello","protocol":3}',
+        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}',
     ]
     response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
     assert json.loads(lines[1]) == response == {
         "type": "hello",
-        "protocol": 2,
-        "features": ["attachments"],
+        "protocol": 3,
+        "features": ["attachments", "generative-ui", "ui-control"],
     }
 
 
@@ -321,13 +320,13 @@ def test_readme_compatibility_matrix_matches_supported_behaviors():
             continue
         cells = [cell.strip() for cell in line.replace("`", "").split("|")[1:-1]]
         row = " ".join(" ".join(cells).split())
-        if row.startswith(("Legacy text-only", "Protocol-2")):
+        if row.startswith(("Protocol 3", "Older")):
             rows.add(row)
     assert rows == {
-        "Legacy text-only Attachment-capable Existing text prompts work without a hello exchange",
-        "Protocol-2 Attachment-capable Hello advertises attachments; text and attachment turns work",
-        "Protocol-2 Pre-protocol-2 Hello returns invalid_prompt; disable attachments, continue text on a separate stream, and show an actionable server-update notice if an attachment was requested",
-        "Legacy text-only Pre-protocol-2 Existing text behavior is unchanged",
+        "Protocol 3 Protocol 3 Hello advertises attachments, generative-ui, and ui-control; text, attachments, and same-turn UI calls work",
+        "Protocol 3 Older The ALPN handshake fails; the client must show a paired-release notice",
+        "Older Protocol 3 The ALPN handshake fails; the server invokes no prompt handler",
+        "Older Older Behavior follows that older pair's own contract",
     }
 
 
@@ -337,10 +336,9 @@ def test_readme_documents_server_first_rollout_and_text_rollback():
     assert "### Rollout and rollback" in text
     rollout = text.split("### Rollout and rollback", 1)[1].split("\n## ", 1)[0]
     prose = " ".join(rollout.lower().split())
-    assert "release and deploy the attachment-capable server plugin first" in prose
-    assert "legacy text-only clients remain compatible" in prose
-    assert "continue with text" in prose
-    assert "actionable server-update notice" in prose
+    assert "versioned pair" in prose
+    assert "alpn change rejects any unpaired peer" in prose
+    assert "rollback means downgrading both sides" in prose
     assert "no data migration" in prose
 
 

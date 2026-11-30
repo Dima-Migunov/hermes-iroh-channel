@@ -60,7 +60,7 @@ Ask the host operator.
 node id: 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
 ticket: endpointabc123...
 endpoint: running
-alpn: iroh-channel/1
+alpn: iroh-channel/2
 relay: default
 allowlist entries: 0
 state dir: /home/you/.hermes/plugins/iroh-channel

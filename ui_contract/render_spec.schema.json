@@ -1,0 +1,15 @@
+{
+  "name": "render_spec",
+  "description": "Send a complete stateful UI spec, patch set, or component tree to the Iroh client for validation. The client's validation result (ok, issues, feedback) returns as this tool's result in the same turn so an invalid spec can be repaired immediately.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "spec": {"type": "object"},
+      "patches": {"type": "array", "items": {"type": "object"}},
+      "title": {"type": "string"},
+      "display": {"enum": ["inline", "standalone"]}
+    },
+    "anyOf": [{"required": ["spec"]}, {"required": ["patches"]}],
+    "additionalProperties": false
+  }
+}

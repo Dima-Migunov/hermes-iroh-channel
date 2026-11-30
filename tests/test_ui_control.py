@@ -1,0 +1,512 @@
+"""Protocol-3 UI control frame and lifecycle tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import transport
+
+
+def _encode(obj) -> bytes:
+    return json.dumps(obj).encode("utf-8") + b"\n"
+
+
+def test_protocol3_constants():
+    assert transport.ALPN == b"iroh-channel/2"
+    assert transport.HELLO_PROTOCOL == 3
+    assert transport.HELLO_FEATURES == ("attachments", "generative-ui", "ui-control")
+
+
+def test_parse_hello_protocol3():
+    frame = transport.parse_hello(
+        _encode({"type": "hello", "protocol": 3})
+    )
+    assert frame == {
+        "type": "hello",
+        "protocol": 3,
+        "features": ["attachments", "generative-ui", "ui-control"],
+    }
+
+
+def test_parse_hello_rejects_protocol2():
+    with pytest.raises(transport.PromptError):
+        transport.parse_hello(_encode({"type": "hello", "protocol": 2}))
+
+
+def test_ui_frame_limit_is_256kib():
+    assert transport.MAX_UI_FRAME_BYTES == 256 * 1024
+    assert transport.MAX_TOOL_FRAME_BYTES == 16 * 1024
+
+
+def test_ui_tool_frame_carries_mode_and_request():
+    frame = transport.ui_tool_frame(
+        "call-1",
+        "prompt_user",
+        {"question": "ok?"},
+        mode="prompt_user",
+        title="Confirm",
+        display="inline",
+        request_id="req-1",
+    )
+    assert frame["type"] == "tool"
+    assert frame["mode"] == "prompt_user"
+    assert frame["title"] == "Confirm"
+    assert frame["display"] == "inline"
+    assert frame["request_id"] == "req-1"
+    assert frame["id"] == "call-1"
+    assert len(transport.encode_frame(frame)) <= transport.MAX_UI_FRAME_BYTES
+
+
+def test_ui_tool_frame_allows_256kib():
+    big = "x" * (200 * 1024)
+    frame = transport.ui_tool_frame(
+        "c", "render_spec", {"data": big}, mode="render_spec", request_id="r"
+    )
+    assert frame is not None
+    assert len(transport.encode_frame(frame)) <= transport.MAX_UI_FRAME_BYTES
+
+
+def test_ui_tool_frame_oversized_marked_truncated_or_dropped():
+    big = "x" * (300 * 1024)
+    frame = transport.ui_tool_frame(
+        "c", "render_spec", {"data": big}, mode="render_spec", request_id="r"
+    )
+    assert frame is None or (
+        len(transport.encode_frame(frame)) <= transport.MAX_UI_FRAME_BYTES
+        and frame.get("truncated") is True
+    )
+
+
+def test_tool_wait_and_result_frames():
+    wait = transport.tool_wait_frame("req-1", "call-1", "prompt_user")
+    assert wait == {
+        "type": "tool_wait",
+        "request_id": "req-1",
+        "tool_call_id": "call-1",
+        "mode": "prompt_user",
+    }
+    result = transport.tool_result_frame("req-1", "call-1", "prompt_user")
+    assert result["type"] == "tool_result"
+    assert result["request_id"] == "req-1"
+    assert result["tool_call_id"] == "call-1"
+
+
+def test_parse_ui_response_valid():
+    raw = _encode(
+        {
+            "type": "ui_response",
+            "request_id": "req-1",
+            "tool_call_id": "call-1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        }
+    )
+    frame = transport.parse_ui_response(raw)
+    assert frame == {
+        "type": "ui_response",
+        "request_id": "req-1",
+        "tool_call_id": "call-1",
+        "response_type": "answer",
+        "payload": {"value": "yes"},
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not json",
+        _encode({"type": "ui_response", "request_id": "", "tool_call_id": "c",
+                 "response_type": "answer", "payload": {}}),
+        _encode({"type": "ui_response", "request_id": "r", "tool_call_id": "",
+                 "response_type": "answer", "payload": {}}),
+        _encode({"type": "ui_response", "request_id": "r", "tool_call_id": "c",
+                 "response_type": "nope", "payload": {}}),
+        _encode({"type": "ui_response", "request_id": "r", "tool_call_id": "c",
+                 "response_type": "answer", "payload": []}),
+        _encode({"type": "ui_response", "request_id": "r", "tool_call_id": "c",
+                 "response_type": "answer"}),
+        _encode({"type": "other", "request_id": "r", "tool_call_id": "c",
+                 "response_type": "answer", "payload": {}}),
+    ],
+)
+def test_parse_ui_response_malformed_returns_none(payload):
+    assert transport.parse_ui_response(payload) is None
+
+
+def test_parse_ui_response_oversized_returns_none():
+    raw = _encode(
+        {
+            "type": "ui_response",
+            "request_id": "r",
+            "tool_call_id": "c",
+            "response_type": "answer",
+            "payload": {"x": "y" * (300 * 1024)},
+        }
+    )
+    assert transport.parse_ui_response(raw) is None
+
+
+class _FakeSend:
+    def __init__(self):
+        self.chunks = []
+        self.closed = False
+
+    async def write_all(self, data):
+        self.chunks.append(data)
+
+    async def finish(self):
+        self.closed = True
+
+    def frames(self):
+        return [json.loads(chunk) for chunk in self.chunks]
+
+
+class _EofRecv:
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def read(self, size_limit):
+        if not self.payload:
+            return b""
+        data, self.payload = self.payload[:size_limit], self.payload[size_limit:]
+        return data
+
+
+class _FakeBi:
+    def __init__(self, payload):
+        self._send = _FakeSend()
+        self._recv = _EofRecv(payload)
+
+    def send(self):
+        return self._send
+
+    def recv(self):
+        return self._recv
+
+
+def _make_server(tmp_path, handler, **kwargs):
+    return transport.ChannelServer(
+        key_store=transport.NodeKeyStore(tmp_path / "key"),
+        allowlist=_allowlist(tmp_path),
+        prompt_handler=handler,
+        **kwargs,
+    )
+
+
+def _allowlist(tmp_path):
+    allowlist = transport.Allowlist(path=tmp_path / "allowlist.json")
+    allowlist._file_entries = frozenset({NODE})
+    allowlist._loaded = True
+    return allowlist
+
+
+NODE = "a" * 64
+
+
+async def test_control_reader_routes_ui_response_after_prompt(tmp_path):
+    received = []
+    server = _make_server(tmp_path, None)
+
+    async def handler(session, text):
+        await asyncio.sleep(0.01)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    server.on_ui_response = lambda session, frame: received.append(frame)
+    response = _encode(
+        {
+            "type": "ui_response",
+            "request_id": "r1",
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        }
+    )
+    bi = _FakeBi(
+        _encode({"type": "prompt", "text": "hi"}) + response
+    )
+
+    await server._serve_stream(bi, NODE)
+
+    assert received == [
+        {
+            "type": "ui_response",
+            "request_id": "r1",
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        }
+    ]
+    assert bi._send.frames()[-1] == {"type": "done"}
+
+
+async def test_control_reader_ignores_unknown_and_malformed_frames(tmp_path):
+    received = []
+    server = _make_server(tmp_path, None)
+
+    async def handler(session, text):
+        await asyncio.sleep(0.01)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    server.on_ui_response = lambda session, frame: received.append(frame)
+    bi = _FakeBi(
+        _encode({"type": "prompt", "text": "hi"})
+        + b'{"type":"other"}\n'
+        + b"not json\n"
+        + b'{"type":"ui_response"}\n'
+    )
+
+    await server._serve_stream(bi, NODE)
+
+    assert received == []
+    assert bi._send.frames()[-1] == {"type": "done"}
+
+
+class _FakeUISession:
+    def __init__(self, chat_id="node:default"):
+        self.chat_id = chat_id
+        self.session_id = chat_id.split(":")[-1]
+        self.node_id = NODE
+        self.terminal = False
+        self.cancelled = False
+        self.frames = []
+
+    async def emit_tool(self, tool_id, name, arguments, **kwargs):
+        self.frames.append(("tool", tool_id, name, kwargs))
+        return True
+
+    async def emit_tool_wait(self, request_id, tool_call_id, mode):
+        self.frames.append(("wait", request_id, tool_call_id, mode))
+        return True
+
+    async def emit_tool_result(self, request_id, tool_call_id, mode):
+        self.frames.append(("result", request_id, tool_call_id, mode))
+        return True
+
+
+def _service(tmp_path):
+    import gateway_adapter
+
+    return gateway_adapter.ChannelService(
+        key_store=transport.NodeKeyStore(tmp_path / "key"),
+        allowlist=_allowlist(tmp_path),
+    )
+
+
+async def test_pending_registry_caps_calls_per_stream(tmp_path):
+    import gateway_adapter
+
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    pending = [
+        service.begin_ui_call(session, session.chat_id, f"c{index}", "prompt_user")
+        for index in range(gateway_adapter.UI_PENDING_MAX_PER_STREAM)
+    ]
+
+    assert all(item is not None for item in pending)
+    assert (
+        service.begin_ui_call(session, session.chat_id, "overflow", "prompt_user")
+        is None
+    )
+
+
+async def test_duplicate_and_cross_stream_responses_are_ignored(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession("node:one")
+    other = _FakeUISession("node:two")
+    service.bind_ui_session(session)
+    pending = service.begin_ui_call(session, session.chat_id, "c1", "prompt_user")
+
+    response = {
+        "type": "ui_response",
+        "request_id": pending.request_id,
+        "tool_call_id": "c1",
+        "response_type": "answer",
+        "payload": {"value": "yes"},
+    }
+    assert service.resolve_ui_response(other, response) is False
+    assert service.resolve_ui_response(session, response) is True
+    assert service.resolve_ui_response(session, response) is False
+    assert await pending.future == {"value": "yes"}
+
+
+async def test_wrong_response_type_does_not_resolve(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    pending = service.begin_ui_call(session, session.chat_id, "c1", "render_spec")
+
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": pending.request_id,
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {},
+        },
+    ) is False
+    assert pending.future.done() is False
+
+
+async def test_wait_ui_call_returns_answer_and_emits_lifecycle_frames(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    task = asyncio.create_task(
+        service.wait_ui_call(
+            "prompt_user",
+            {"question": "ok?"},
+            {"session_id": session.chat_id, "tool_call_id": "c1"},
+        )
+    )
+    await asyncio.sleep(0)
+    wait_frame = next(frame for frame in session.frames if frame[0] == "wait")
+
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": wait_frame[1],
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        },
+    )
+    result = await asyncio.wait_for(task, timeout=1)
+    await asyncio.sleep(0)
+
+    assert json.loads(result) == {"value": "yes"}
+    assert [frame[0] for frame in session.frames].count("tool") == 1
+    assert [frame[0] for frame in session.frames].count("wait") == 1
+    assert [frame[0] for frame in session.frames].count("result") == 1
+
+
+async def test_wait_ui_call_timeout_returns_bounded_result(tmp_path, monkeypatch):
+    import gateway_adapter
+
+    monkeypatch.setattr(gateway_adapter, "UI_PENDING_TIMEOUT", 0.01)
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+
+    result = await service.wait_ui_call(
+        "render_spec",
+        {"spec": {}},
+        {"session_id": session.chat_id, "tool_call_id": "c1"},
+    )
+
+    assert json.loads(result) == {"ok": False, "error": "timeout"}
+    assert service.ui_call_count(session) == 0
+
+
+async def test_cancel_session_resolves_pending_call(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    task = asyncio.create_task(
+        service.wait_ui_call(
+            "prompt_user",
+            {"question": "ok?"},
+            {"session_id": session.chat_id, "tool_call_id": "c1"},
+        )
+    )
+    await asyncio.sleep(0)
+
+    service.cancel_session_ui_calls(session)
+    result = await asyncio.wait_for(task, timeout=1)
+
+    assert json.loads(result) == {"ok": False, "error": "cancelled"}
+    assert service.ui_call_count(session) == 0
+
+
+async def test_present_ui_announces_once_without_waiting(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    context = {"session_id": session.chat_id, "tool_call_id": "c1"}
+
+    await service.present_ui({"components": [{"_type": "Text", "value": "hi"}]}, context)
+    await service.present_ui({"components": []}, context)
+
+    tools = [frame for frame in session.frames if frame[0] == "tool"]
+    assert len(tools) == 1
+    assert tools[0][3]["mode"] == "present"
+    assert not any(frame[0] == "wait" for frame in session.frames)
+
+
+def test_contract_loader_fails_closed(tmp_path):
+    import tools as iroh_tools
+
+    assert iroh_tools.load_ui_contract() is not None
+    assert iroh_tools.load_ui_contract(tmp_path) is None
+
+
+async def test_render_spec_returns_validation_feedback(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    task = asyncio.create_task(
+        service.wait_ui_call(
+            "render_spec",
+            {"spec": {"root": "Card"}},
+            {"session_id": session.chat_id, "tool_call_id": "c1"},
+        )
+    )
+    await asyncio.sleep(0)
+    wait_frame = next(frame for frame in session.frames if frame[0] == "wait")
+
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": wait_frame[1],
+            "tool_call_id": "c1",
+            "response_type": "spec_validation",
+            "payload": {"ok": False, "issues": ["unknown component"], "feedback": "fix root"},
+        },
+    )
+    result = json.loads(await asyncio.wait_for(task, timeout=1))
+
+    assert result["ok"] is False
+    assert result["issues"] == ["unknown component"]
+
+
+def test_registration_fails_closed_when_contract_is_invalid(tmp_path, monkeypatch):
+    import tools as iroh_tools
+
+    class Context:
+        manifest = object()
+
+        def register_tool(self, **kwargs):
+            raise AssertionError("UI tool must not register")
+
+    monkeypatch.setattr(iroh_tools, "UI_CONTRACT_DIR", tmp_path)
+    monkeypatch.setattr(iroh_tools, "_contract", None)
+
+    assert iroh_tools.register_tools(Context()) is False
+
+
+async def test_present_handler_schedules_announcement_inside_loop(tmp_path, monkeypatch):
+    import tools as iroh_tools
+
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    monkeypatch.setattr(iroh_tools, "_service", service)
+
+    result = iroh_tools._present(
+        {"components": []},
+        session_id=session.chat_id,
+        tool_call_id="c1",
+    )
+    await asyncio.sleep(0)
+
+    assert json.loads(result)["ok"] is True
+    assert [frame for frame in session.frames if frame[0] == "tool"]

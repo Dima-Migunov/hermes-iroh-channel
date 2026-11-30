@@ -1,0 +1,18 @@
+{
+  "name": "prompt_user",
+  "description": "Ask the Iroh user for input and wait for the answer in the same turn. Use this instead of asking a question in prose. Provide either a question with simple options or a Form/component tree; the correlated client answer becomes this tool's result.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "question": {"type": "string"},
+      "title": {"type": "string"},
+      "display": {"enum": ["inline", "standalone"]},
+      "components": {
+        "type": "array",
+        "items": {"type": "object"}
+      }
+    },
+    "required": ["question"],
+    "additionalProperties": true
+  }
+}

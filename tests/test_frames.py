@@ -129,16 +129,20 @@ def test_tool_frame_rejects_an_oversized_payload():
 
 
 def test_alpn_and_hello_constants_are_stable():
-    assert transport.ALPN == b"iroh-channel/1"
-    assert transport.HELLO_PROTOCOL == 2
-    assert transport.HELLO_FEATURES == ("attachments",)
+    assert transport.ALPN == b"iroh-channel/2"
+    assert transport.HELLO_PROTOCOL == 3
+    assert transport.HELLO_FEATURES == (
+        "attachments",
+        "generative-ui",
+        "ui-control",
+    )
 
 
 def test_parse_valid_hello():
-    assert transport.parse_hello(b'{"type":"hello","protocol":2}\n') == {
+    assert transport.parse_hello(b'{"type":"hello","protocol":3}\n') == {
         "type": "hello",
-        "protocol": 2,
-        "features": ["attachments"],
+        "protocol": 3,
+        "features": ["attachments", "generative-ui", "ui-control"],
     }
 
 
@@ -151,7 +155,7 @@ def test_parse_valid_hello():
         b'{"type":"prompt","protocol":2}\n',
         b'{"type":"hello"}\n',
         b'{"type":"hello","protocol":1}\n',
-        b'{"type":"hello","protocol":3}\n',
+        b'{"type":"hello","protocol":2}\n',
         b'{"type":"hello","protocol":"2"}\n',
         b'{"type":"hello","protocol":true}\n',
         b"\xff\n",

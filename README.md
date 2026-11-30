@@ -366,7 +366,7 @@ a breaking change requires a new ALPN.
 
 | Property | Value |
 | --- | --- |
-| ALPN | `iroh-channel/1` |
+| ALPN | `iroh-channel/2` |
 | Transport | QUIC over Iroh, one endpoint per agent |
 | Streams | One bidirectional stream per hello probe or prompt/response exchange |
 | Framing | UTF-8 JSON Lines: one JSON object per line, one trailing `\n` per frame |
@@ -379,19 +379,19 @@ code if it does not match.
 A connection is closed before any stream is read when the remote node id is not
 in the effective allowlist.
 
-### Protocol-2 capability hello
+### Protocol-3 capability hello
 
-Protocol 2 uses a JSON capability probe without changing ALPN. A client opens a
+Protocol 3 uses a JSON capability probe. A client opens a
 dedicated bidirectional stream, sends one hello line, and finishes its write side:
 
 ```json
-{"type":"hello","protocol":2}
+{"type":"hello","protocol":3}
 ```
 
 An attachment-capable server replies with one line and finishes its response side:
 
 ```json
-{"type":"hello","protocol":2,"features":["attachments"]}
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}
 ```
 
 The hello stream creates no conversation, emits no `start`, and invokes no agent.
@@ -400,7 +400,7 @@ text-only clients need no hello.
 
 A malformed or unsupported hello receives
 `{"type":"error","message":"invalid_prompt"}`. Only that reply from a hello probe
-indicates a pre-protocol-2 server; `unauthorized`, `rate_limited`, `timeout`, and
+indicates a pre-protocol-3 server; `unauthorized`, `rate_limited`, `timeout`, and
 transport failures must not be treated as capability absence.
 
 ### Frame types
@@ -410,8 +410,8 @@ for forward compatibility.
 
 | Type | Direction | Fields |
 | --- | --- | --- |
-| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `2` |
-| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `2`, `features`: `["attachments"]` |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3` |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]` |
 | `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
 | `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
@@ -458,16 +458,17 @@ The client sends exactly one prompt per stream, as the first line:
   before their trailing newline. A longer line yields
   `{"type":"error","message":"prompt_too_large"}`.
 - The client must send the newline (or close its send side) to finish the prompt
-  line. For a text-only prompt, bytes after the first newline are ignored and the
-  stream is thereafter a response channel. For an attachment prompt, only
-  `attachment` chunk objects may follow the prompt line on that same stream.
+  line. For an attachment prompt, only `attachment` chunk objects may follow
+  until the complete declared set has arrived. After that complete request the
+  stream is a response channel; the client may send correlated `ui_response`
+  control frames while the server streams the turn.
 
 The server waits 30 seconds for the prompt line, then fails the stream with
 `timeout`.
 
 ### Attachment prompts
 
-After a protocol-2 hello succeeds, open a new stream and send a prompt whose
+After a protocol-3 hello succeeds, open a new stream and send a prompt whose
 metadata declares each file. For example, this declares a six-byte UTF-8 text
 file whose contents are `hello!`:
 
@@ -661,23 +662,44 @@ the line as-is.
 
 ### Interactive blocks
 
-On Hermes versions that expose `ctx.register_tool`, the plugin attempts to
-register a `present` tool in the `iroh` toolset. Interactive blocks are available
-only when registration succeeds. The tool accepts optional surrounding `content`
-and a required `components` array, acknowledges immediately, and relies on the
-model ending its turn as instructed while the client renders the block. A later
-prompt beginning with `⟨answer⟩` is forwarded unchanged as the user's answer.
+On Hermes versions that expose async tool registration, the plugin loads the
+generated `ui_contract/` artifacts (manifest, `present`, `prompt_user`, and
+`render_spec` schemas, and guidance) and registers three tools in the `iroh`
+toolset:
 
-When registration is unavailable or fails — for example on an older Hermes
-without a callable `register_tool`, or when registration is rejected — platform
-registration still succeeds. `present` stays unavailable, the platform hint
-omits the tool name and answer marker, and chat continues with the existing
-plain-text behavior.
+- `present` is synchronous and display-only. It acknowledges immediately, emits
+  one UI `tool` frame with `mode: "present"`, and never creates a `tool_wait`.
+- `prompt_user` is async. It emits the UI `tool` announcement and one
+  `tool_wait`, waits for one correlated `answer`, and returns the bounded answer
+  or form object as its tool result in the same turn.
+- `render_spec` is async. It emits the UI call and `tool_wait`, waits for one
+  correlated `spec_validation`, and returns the client's `ok`, issues, and
+  feedback so the model can repair an invalid spec in the same turn.
 
-Delivery currently follows Hermes tool-progress lines. With tool progress
-disabled, or while the original turn remains active, an immediate `⟨answer⟩` may
-not be delivered or may be rejected as busy; host-level lifecycle integration
-remains a follow-up.
+The client answers a pending call on the same stream after the complete prompt
+request:
+
+```json
+{"type":"ui_response","request_id":"<from tool_wait>","tool_call_id":"<tool-call id>","response_type":"answer","payload":{"value":"yes"}}
+```
+
+The server validates the 256 KiB control-frame limit, correlates only with the
+pending call on the same authenticated stream and session, resolves it at most
+once, and emits one `tool_result`. Duplicate, stale, malformed, unknown, or
+cross-stream responses are ignored. A disconnect, cancellation, timeout,
+terminal completion, or plugin unload resolves pending calls with a bounded
+result; no tool call is left unresolved.
+
+UI `tool`, `tool_wait`, and `tool_result` frames use the existing frame sequence
+and never alter delta text or produce a terminal frame. UI announcements do not
+need a progress line; ordinary tool progress-line correlation stays unchanged.
+
+When artifacts are missing, malformed, outdated, or hashed incorrectly, or when
+registration is unavailable or rejected (no callable `register_tool`), platform registration succeeds.
+All UI tools stay unavailable, the platform hint omits generative-ui
+instructions, and chat continues with plain text. A prompt beginning with the
+legacy `⟨answer⟩` marker is forwarded unchanged as ordinary text and does not
+resolve a pending UI call.
 
 ### Append-only delta semantics
 
@@ -774,44 +796,34 @@ Different session ids, or different node ids, run concurrently.
 
 ### Client/server compatibility
 
-ALPN remains `iroh-channel/1` for every combination. The JSON hello feature probe
-is additive; legacy text prompt bytes and response frames are unchanged.
+ALPN `iroh-channel/2` and hello protocol `3` are a breaking pair. The server
+rejects every connection negotiated on another ALPN, so protocol-1 and
+protocol-2 clients cannot exchange application data with it. Client and plugin
+must be released and deployed together; there is no mixed-version mode.
 
 | Client | Server | Behavior |
 | --- | --- | --- |
-| Legacy text-only | Attachment-capable | Existing text prompts work without a hello exchange |
-| Protocol-2 | Attachment-capable | Hello advertises `attachments`; text and attachment turns work |
-| Protocol-2 | Pre-protocol-2 | Hello returns `invalid_prompt`; disable attachments, continue text on a separate stream, and show an actionable server-update notice if an attachment was requested |
-| Legacy text-only | Pre-protocol-2 | Existing text behavior is unchanged |
+| Protocol 3 | Protocol 3 | Hello advertises `attachments`, `generative-ui`, and `ui-control`; text, attachments, and same-turn UI calls work |
+| Protocol 3 | Older | The ALPN handshake fails; the client must show a paired-release notice |
+| Older | Protocol 3 | The ALPN handshake fails; the server invokes no prompt handler |
+| Older | Older | Behavior follows that older pair's own contract |
 
-A new client must not interpret hello `unauthorized`, `rate_limited`, `timeout`,
-or a transport failure as an old server. See [Rollout and rollback](#rollout-and-rollback)
-for the server-first release order.
+A protocol-3 client must not interpret `unauthorized`, `rate_limited`,
+`timeout`, or a transport failure as a version mismatch. See
+[Rollout and rollback](#rollout-and-rollback).
 
 ### Rollout and rollback
 
-1. Release and deploy the attachment-capable server plugin first. Confirm its
-   protocol-2 hello advertises `attachments`.
-2. Keep existing text clients in place. Legacy text-only clients remain
-   compatible and need no hello exchange.
-3. Release the desktop client only after the server deployment is confirmed.
+1. Release the protocol-3 plugin and the matching app build as a versioned pair.
+2. Deploy the server plugin and app together; the ALPN change rejects any
+   unpaired peer before a prompt is read.
+3. Confirm the protocol-3 hello advertises `attachments`, `generative-ui`, and
+   `ui-control` before enabling UI tools for users.
 
-If a new client's hello receives `invalid_prompt`, it must disable attachment
-sending and continue with text on a separate prompt stream. When the user tried
-to attach a file, show an actionable server-update notice such as:
-
-> Attachments are unavailable on this server. Update the Hermes Iroh Channel
-> server plugin to the minimum version in its release notes, or continue with
-> text.
-
-Do not show that fallback for `unauthorized`, `rate_limited`, `timeout`, or a
-transport failure.
-
-Rollback requires no data migration. Reverting the server leaves text-only
-clients compatible; a new client sees the old-server hello fallback, disables
-attachments, and shows the update notice above. Already-cached media remains
-governed by Hermes cache retention. Attachments require the advertised minimum
-server version.
+Rollback means downgrading both sides to the previous paired release. There is
+no protocol-3 mixed-version compatibility and no data migration: new history
+fields are client-side and additive, and the plugin stores no new persistent UI
+state. Already-cached media remains governed by Hermes cache retention.
 
 ### Close behavior
 
@@ -837,12 +849,12 @@ async def main(ticket: str) -> None:
     client = await iroh.Endpoint.bind(
         iroh.EndpointOptions(
             preset=iroh.preset_n0(),
-            alpns=[b"iroh-channel/1"],
+            alpns=[b"iroh-channel/2"],
         )
     )
     addr = iroh.EndpointTicket.from_string(ticket).endpoint_addr()
 
-    conn = await client.connect(addr, b"iroh-channel/1")
+    conn = await client.connect(addr, b"iroh-channel/2")
     bi = await conn.open_bi()
     send, recv = bi.send(), bi.recv()
 
@@ -913,7 +925,7 @@ Returns one labeled line per fact. A running endpoint:
 node id: 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
 ticket: endpointabc123...
 endpoint: running
-alpn: iroh-channel/1
+alpn: iroh-channel/2
 relay: default
 allowlist entries: 2
 state dir: /home/you/.hermes/plugins/iroh-channel
@@ -1040,21 +1052,12 @@ part.
 If the script stops after pushing, the commit and tag are already on the
 remote; create the release for that tag in the GitHub UI.
 
-### Attachment release notes
+### Paired UI release notes
 
-The attachment-capable release notes must identify inbound image and file
-attachments and state the first released plugin version that accepts protocol-2
-attachments on this exact line:
-
-`Minimum attachment-capable server plugin: v<actual released version>`
-
-Release automation remains the source of truth. Replace the placeholder only
-with the actual released attachment-capable version after its tag exists; do not
-guess a future version, copy the checkout's unreleased version, or publish the
-placeholder. This guidance intentionally has no numeric minimum before that
-release exists. Release and rollback notes must also state that text-only
-clients remain compatible and attachments require the advertised minimum server
-version.
+Protocol 3 is a breaking pair. Release notes must name the matching app and
+plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
+Rollback means downgrading both sides; there is no mixed-version mode and no
+data migration.
 
 ## Tests
 

@@ -168,15 +168,15 @@ async def test_hello_finishes_without_creating_or_invoking_a_session(tmp_path):
         await session.finish()
 
     server.set_prompt_handler(handler)
-    bi = FakeBi(b'{"type":"hello","protocol":2}\n')
+    bi = FakeBi(b'{"type":"hello","protocol":3}\n')
 
     await server._serve_stream(bi, NODE_A)
 
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 2,
-            "features": ["attachments"],
+            "protocol": 3,
+            "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
     assert bi._send.closed is True
@@ -207,7 +207,7 @@ async def test_hello_finishes_write_side_after_reply_without_agent_turn(tmp_path
             await super().finish()
 
     server.set_prompt_handler(handler)
-    bi = FakeBi(b'{"type":"hello","protocol":2}\n')
+    bi = FakeBi(b'{"type":"hello","protocol":3}\n')
     bi._send = RecordingSend()
 
     await server._serve_stream(bi, NODE_A)
@@ -228,7 +228,7 @@ async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
 
     server.set_prompt_handler(handler)
     bi = FakeBi(
-        b'{"type":"hello","protocol":2}\n'
+        b'{"type":"hello","protocol":3}\n'
         b'{"type":"prompt","text":"must not run"}\n'
     )
 
@@ -237,8 +237,8 @@ async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 2,
-            "features": ["attachments"],
+            "protocol": 3,
+            "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
     assert invoked == []
@@ -248,7 +248,7 @@ async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
 
 async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
     server = make_server(tmp_path)
-    prefix = b'{"type":"hello","protocol":2}'
+    prefix = b'{"type":"hello","protocol":3}'
     raw = prefix + b" " * (transport.MAX_PROMPT_BYTES - len(prefix)) + b"\n"
     bi = FakeBi(raw)
 
@@ -257,8 +257,8 @@ async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 2,
-            "features": ["attachments"],
+            "protocol": 3,
+            "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
     assert bi._send.closed is True
@@ -266,7 +266,7 @@ async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
 
 async def test_hello_rejects_an_oversized_line(tmp_path):
     server = make_server(tmp_path)
-    prefix = b'{"type":"hello","protocol":2}'
+    prefix = b'{"type":"hello","protocol":3}'
     raw = prefix + b" " * (transport.MAX_PROMPT_BYTES - len(prefix) + 1) + b"\n"
     bi = FakeBi(raw)
 
@@ -497,7 +497,7 @@ async def test_handler_receives_validated_attachments_in_declaration_order(tmp_p
     ]
 
 
-async def test_trailing_attachment_frame_is_rejected_before_session_start(tmp_path):
+async def test_trailing_control_frame_after_attachments_is_ignored(tmp_path):
     server = make_server(tmp_path)
     invoked = []
 
@@ -516,10 +516,8 @@ async def test_trailing_attachment_frame_is_rejected_before_session_start(tmp_pa
 
     await server._serve_stream(bi, NODE_A)
 
-    assert bi.frames() == [
-        {"type": "error", "message": transport.ERR_INVALID_ATTACHMENT}
-    ]
-    assert invoked == []
+    assert len(invoked) == 1
+    assert bi.frames()[-1] == {"type": "done"}
     assert server._sessions == {}
     assert server._upload_reservations == set()
 

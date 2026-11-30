@@ -181,30 +181,6 @@ async def test_assembly_rejects_an_unterminated_final_chunk():
     assert excinfo.value.code == "invalid_attachment"
 
 
-async def test_assembly_times_out_waiting_for_eof_after_the_complete_set():
-    class StalledRecv:
-        def __init__(self, first):
-            self.first = first
-
-        async def read(self, size_limit):
-            if self.first is not None:
-                chunk = self.first
-                self.first = None
-                return chunk
-            await asyncio.Future()
-
-    reader = transport.LineReader(StalledRecv(chunk("a", encoded(b"a"))))
-
-    with pytest.raises(transport.PromptError) as excinfo:
-        await transport.assemble_attachments(
-            reader,
-            (metadata("a", 1),),
-            asyncio.get_running_loop().time() + 0.01,
-        )
-
-    assert excinfo.value.code == "timeout"
-
-
 async def test_finish_upload_rejects_an_expired_deadline_before_reading():
     recv = FakeRecv([])
     reader = transport.LineReader(recv)
@@ -220,15 +196,12 @@ async def test_finish_upload_rejects_an_expired_deadline_before_reading():
     assert recv.reads == 0
 
 
-@pytest.mark.parametrize(
-    "trailing",
-    [b'{"type":"done"}\n', b"trailing without newline"],
-)
-async def test_assembly_rejects_trailing_data_after_the_complete_set(trailing):
-    with pytest.raises(transport.PromptError) as excinfo:
-        await assemble(
-            (metadata("a", 1),),
-            [chunk("a", encoded(b"a")), trailing],
-        )
+async def test_assembly_allows_control_frames_after_the_complete_set():
+    # Protocol 3: correlated ui_response frames may follow the complete
+    # attachment set; trailing non-attachment data is not an attachment error.
+    result = await assemble(
+        (metadata("a", 1),),
+        [chunk("a", encoded(b"a")), b'{"type":"ui_response"}\n'],
+    )
 
-    assert excinfo.value.code == "invalid_attachment"
+    assert len(result) == 1

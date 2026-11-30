@@ -28,14 +28,18 @@ from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
-ALPN = b"iroh-channel/1"
-HELLO_PROTOCOL = 2
-HELLO_FEATURES = ("attachments",)
+ALPN = b"iroh-channel/2"
+HELLO_PROTOCOL = 3
+HELLO_FEATURES = ("attachments", "generative-ui", "ui-control")
 DEFAULT_SESSION_ID = "default"
 
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_DELTA_BYTES = 16 * 1024
 MAX_TOOL_FRAME_BYTES = 16 * 1024
+# UI tool/wait/result and client ui_response frames use a separate 256 KiB cap.
+MAX_UI_FRAME_BYTES = 256 * 1024
+UI_TOOL_MODES = frozenset({"present", "prompt_user", "render_spec"})
+UI_RESPONSE_TYPES = frozenset({"answer", "spec_validation"})
 MAX_METADATA_BYTES = 4096
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -794,6 +798,10 @@ def _build_tool_frame(
     arguments: dict,
     *,
     truncated: bool = False,
+    mode: Optional[str] = None,
+    title: Optional[str] = None,
+    display: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> Optional[tuple[dict, bytes]]:
     """Build one bounded ``tool`` frame and its encoded bytes, or None."""
     if not isinstance(name, str) or not name:
@@ -805,13 +813,22 @@ def _build_tool_frame(
         frame["id"] = tool_id
     frame["name"] = name
     frame["arguments"] = arguments
+    is_ui = mode in UI_TOOL_MODES
+    if is_ui:
+        frame["mode"] = mode
+    if isinstance(title, str) and title:
+        frame["title"] = title
+    if display in ("inline", "standalone"):
+        frame["display"] = display
+    if isinstance(request_id, str) and request_id:
+        frame["request_id"] = request_id
     if truncated:
         frame["truncated"] = True
     try:
         encoded = encode_frame(frame)
     except (TypeError, ValueError):
         return None
-    if len(encoded) > MAX_TOOL_FRAME_BYTES:
+    if len(encoded) > (MAX_UI_FRAME_BYTES if is_ui else MAX_TOOL_FRAME_BYTES):
         return None
     return frame, encoded
 
@@ -831,6 +848,90 @@ def tool_frame(
     """
     built = _build_tool_frame(tool_id, name, arguments, truncated=truncated)
     return None if built is None else built[0]
+
+
+def ui_tool_frame(
+    tool_id: str,
+    name: str,
+    arguments: dict,
+    *,
+    mode: str,
+    request_id: str,
+    title: Optional[str] = None,
+    display: Optional[str] = None,
+    truncated: bool = False,
+) -> Optional[dict]:
+    """Build one bounded UI ``tool`` frame (256 KiB), or None."""
+    if mode not in UI_TOOL_MODES:
+        return None
+    built = _build_tool_frame(
+        tool_id,
+        name,
+        arguments,
+        truncated=truncated,
+        mode=mode,
+        title=title,
+        display=display,
+        request_id=request_id,
+    )
+    return None if built is None else built[0]
+
+
+def tool_wait_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
+    return {
+        "type": "tool_wait",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "mode": mode,
+    }
+
+
+def tool_result_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
+    return {
+        "type": "tool_result",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "mode": mode,
+    }
+
+
+def parse_ui_response(raw: bytes) -> Optional[dict]:
+    """Parse one client ``ui_response`` control frame; None when malformed."""
+    if len(raw) > MAX_UI_FRAME_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or payload.get("type") != "ui_response":
+        return None
+    request_id = payload.get("request_id")
+    tool_call_id = payload.get("tool_call_id")
+    response_type = payload.get("response_type")
+    body = payload.get("payload")
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    if not isinstance(tool_call_id, str) or not tool_call_id:
+        return None
+    if response_type not in UI_RESPONSE_TYPES:
+        return None
+    if not isinstance(body, dict):
+        return None
+    return {
+        "type": "ui_response",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "response_type": response_type,
+        "payload": body,
+    }
 
 
 def done_frame(metadata: Optional[dict] = None) -> dict:
@@ -1087,10 +1188,13 @@ async def finish_attachment_upload(
     *,
     idle_timeout: float = ATTACHMENT_IDLE_TIMEOUT,
 ) -> None:
+    # Protocol 3: after the complete attachment set, the client may send
+    # correlated ui_response control frames on the same stream; do not require
+    # EOF. Trailing garbage is handled by the control reader (unknown frames
+    # are ignored); unknown/invalid attachments are still rejected above.
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
         raise PromptError(ERR_TIMEOUT, "attachment upload deadline exceeded")
-    await reader.ensure_eof(timeout=min(idle_timeout, remaining))
 
 
 def parse_attachment_chunk(raw: bytes) -> tuple[str, bytes]:
@@ -1280,16 +1384,30 @@ class StreamSession:
         arguments: dict,
         *,
         truncated: bool = False,
+        mode: Optional[str] = None,
+        title: Optional[str] = None,
+        display: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> bool:
         """Write one optional ``tool`` frame before the terminal frame.
 
         Returns False when the session is closed or the payload cannot be encoded
-        within the 16 KiB frame limit. A skipped frame is presentation data only:
-        the text stream keeps going, and frames do not consume its byte budget.
+        within the 16 KiB ordinary or 256 KiB UI frame limit. A skipped frame is
+        presentation data only: the text stream keeps going, and frames do not
+        consume its byte budget.
         """
         if not self._can_write():
             return False
-        built = _build_tool_frame(tool_id, name, arguments, truncated=truncated)
+        built = _build_tool_frame(
+            tool_id,
+            name,
+            arguments,
+            truncated=truncated,
+            mode=mode,
+            title=title,
+            display=display,
+            request_id=request_id,
+        )
         if built is None:
             return False
         frame, encoded = built
@@ -1299,6 +1417,43 @@ class StreamSession:
         self.tool_frames_sent += 1
         self.tool_bytes_sent += len(encoded)
         return True
+
+    async def emit_tool_wait(
+        self, request_id: str, tool_call_id: str, mode: str
+    ) -> bool:
+        """Announce one pending UI call; non-terminal and bounded."""
+        if not self._can_write():
+            return False
+        if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
+            return False
+        encoded = encode_frame(
+            tool_wait_frame(request_id, tool_call_id, mode)
+        )
+        if len(encoded) > MAX_UI_FRAME_BYTES:
+            return False
+        await self._write(
+            tool_wait_frame(request_id, tool_call_id, mode), encoded=encoded
+        )
+        return not self.cancelled
+
+    async def emit_tool_result(
+        self, request_id: str, tool_call_id: str, mode: str
+    ) -> bool:
+        """Confirm one accepted UI response; non-terminal and bounded."""
+        if not self._can_write():
+            return False
+        if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
+            return False
+        encoded = encode_frame(
+            tool_result_frame(request_id, tool_call_id, mode)
+        )
+        if len(encoded) > MAX_UI_FRAME_BYTES:
+            return False
+        await self._write(
+            tool_result_frame(request_id, tool_call_id, mode),
+            encoded=encoded,
+        )
+        return not self.cancelled
 
     async def finish(self, metadata: Optional[dict] = None) -> None:
         while self._terminal_pending:
@@ -1448,6 +1603,9 @@ class ChannelServer:
         self.relay = relay
         self.prompt_handler = prompt_handler
         self.on_session_end = on_session_end
+        # Protocol-3 control channel: called with (session, ui_response) for
+        # valid correlated client frames; unknown/malformed frames are dropped.
+        self.on_ui_response: Optional[Callable[[StreamSession, dict], None]] = None
         self.bind_addr = bind_addr
         self.preset = preset
         self.turn_timeout = turn_timeout
@@ -1929,17 +2087,26 @@ class ChannelServer:
             )
             stopped_task = asyncio.create_task(self._watch_send_stopped(send))
             finished_task = asyncio.create_task(session.finished.wait())
+            # Protocol-3 control reader: starts only after the complete request
+            # and attachment upload; stops at terminal/disconnect/cancel/timeout.
+            control_task = asyncio.create_task(
+                self._control_reader(reader, session)
+            )
             try:
                 await self._wait_for_session_end(
                     session, finished_task, stopped_task
                 )
             finally:
-                for task in (finished_task, stopped_task):
+                for task in (finished_task, stopped_task, control_task):
                     task.cancel()
                 if not handler_task.done():
                     handler_task.cancel()
                 await asyncio.gather(
-                    handler_task, finished_task, stopped_task, return_exceptions=True
+                    handler_task,
+                    finished_task,
+                    stopped_task,
+                    control_task,
+                    return_exceptions=True,
                 )
         finally:
             if self._sessions.get(chat_id) is session:
@@ -1954,6 +2121,48 @@ class ChannelServer:
                         "iroh session-end cleanup failed: %s",
                         type(exc).__name__,
                     )
+
+    async def _control_reader(
+        self, reader: "LineReader", session: "StreamSession"
+    ) -> None:
+        """Read correlated client ``ui_response`` frames after the request.
+
+        Only valid ``ui_response`` frames on this authenticated stream are
+        routed; unknown, malformed, stale, or oversized frames are ignored.
+        Stops on terminal frame, client EOF, cancellation, or timeout.
+        """
+        try:
+            while not session.terminal and not session.cancelled:
+                try:
+                    raw = await reader.read_line(
+                        limit=MAX_UI_FRAME_BYTES,
+                        timeout=self.turn_timeout,
+                        empty_error=ERR_INVALID_PROMPT,
+                    )
+                except PromptError:
+                    return
+                frame = parse_ui_response(raw)
+                if frame is None:
+                    # Ignore unknown/malformed frames, but yield so a client
+                    # streaming garbage cannot starve the turn timer.
+                    await asyncio.sleep(0)
+                    continue
+                if session.terminal or session.cancelled:
+                    return
+                callback = self.on_ui_response
+                if callback is None:
+                    continue
+                try:
+                    callback(session, frame)
+                except Exception as exc:
+                    logger.debug(
+                        "iroh ui_response routing failed: %s",
+                        type(exc).__name__,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("iroh control reader stopped: %s", type(exc).__name__)
 
     @staticmethod
     async def _watch_send_stopped(send: Any) -> None:

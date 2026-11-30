@@ -47,11 +47,13 @@ def test_manifest_advertises_inbound_attachments():
     assert "plain text" in description
 
 
-def test_manifest_declares_present_tool():
+def test_manifest_declares_ui_tools():
     text = MANIFEST.read_text(encoding="utf-8")
 
     assert "provides_tools:" in text
     assert "- present" in text
+    assert "- prompt_user" in text
+    assert "- render_spec" in text
 
 
 def test_manifest_declares_pre_tool_call_hook():
