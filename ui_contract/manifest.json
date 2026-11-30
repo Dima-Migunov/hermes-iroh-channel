@@ -2,7 +2,7 @@
   "schema": 1,
   "protocol": 3,
   "contract_version": "1",
-  "sha256": "ae32ac81d194dbdf3164746c5b1680383b77e23522ad3cb8bd4149faf2138d1f",
+  "sha256": "ead79cc251c67f12cce2fd5f8bd353bb7607b23a40fdfcbae4903aae750a43e1",
   "schemas": {
     "present": "present.schema.json",
     "prompt_user": "prompt_user.schema.json",

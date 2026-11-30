@@ -19,868 +19,1101 @@
       "components": {
         "type": "array",
         "items": {
-          "type": "object",
-          "properties": {
-            "_type": {
-              "type": "string",
-              "enum": [
-                "Header",
-                "Text",
-                "Caption",
-                "Image",
-                "Divider",
-                "Diagram",
-                "Map",
-                "Fact",
-                "Button",
-                "Select",
-                "Input",
-                "DatePicker",
-                "Checkbox",
-                "Slider",
-                "RadioGroup",
-                "CheckboxGroup",
-                "Form",
-                "Card",
-                "Col",
-                "Row",
-                "Spacer",
-                "Badge",
-                "Box",
-                "Tabs",
-                "ListView",
-                "ListViewItem",
-                "Steps",
-                "Timeline",
-                "Table",
-                "Markdown",
-                "Chart",
-                "Citation",
-                "Alert",
-                "Carousel",
-                "Icon"
-              ],
-              "description": "The component to render. \"Header\": A section heading. Renders as a bold title.; \"Text\": A run of text. Use for paragraphs, labels, or inline copy.; \"Caption\": Secondary, de-emphasized text under a primary element.; \"Image\": An image. Provide `src` and `alt` for accessibility. Put several images in a `Row` for a gallery, or a `sm` image beside text for a thumbnail.; \"Divider\": A horizontal rule between sections.; \"Diagram\": A diagram drawn from Mermaid source, such as a flowchart, a sequence of messages, or the states of a process. Keep it small and label the nodes in plain words.; \"Map\": Places on a map, such as the stops of a trip or locations to compare, with an optional route through them in order.; \"Fact\": A label/value pair, rendered as a key followed by its value. Use for compact metadata, and put an answer's key figures side by side in a `Row`.; \"Button\": A clickable button. Carries `_action` describing the side effect or resume value. Set `submit` to submit an ancestor Form/Card instead of firing `_action` on click.; \"Select\": A dropdown selector. Carries `_action` describing the on-select behavior.; \"Input\": A text input. Carries `_action` describing the on-submit behavior.; \"DatePicker\": A date, datetime, or time input. Carries `_action`, which runs once per committed value: a pick from the picker, or a typed value on blur or Enter.; \"Checkbox\": A checkbox with a label. Carries `_action` describing the on-change behavior.; \"Slider\": A numeric range control. Carries `_action` describing the committed value.; \"RadioGroup\": A group of mutually exclusive radio options. Carries `_action` describing the on-change behavior.; \"CheckboxGroup\": A group of checkbox options where any number can be checked. Set `progress` for a checklist the user works through. Carries `_action` describing the on-change behavior.; \"Form\": Wraps named child controls (Select/Input/Checkbox/RadioGroup/CheckboxGroup/DatePicker with a `name`). Carries `_action`; on submit it fires with every named control's value, keyed by `name`.; \"Card\": A module the reader scans or acts on, such as a summary, a checklist, a form, or one option in a comparison. It renders as a panel, so keep plain sections (a `Header` with `Text` or `Markdown`) outside cards, and do not wrap the whole answer in one card or nest cards. It takes on a framed surface when `background` is set, when `confirm`/`cancel` add a footer, or when it is a slot in a `Carousel`. Set `asForm` to collect named child control values on submit.; \"Col\": A vertical stack; children laid out top to bottom.; \"Row\": A horizontal row; children laid out left to right.; \"Spacer\": Empty space that pushes neighbors apart.; \"Badge\": A small labeled tag, e.g. for status or category.; \"Box\": A generic container for composition, e.g. a progress bar built from an outer track Box containing a partial-width fill Box. Size accepts numbers (pixels) and CSS lengths; background accepts colors and gradients. These render as inline styles rather than data-attribute hooks.; \"Tabs\": Panels the user switches between with tabs, one visible at a time. Use it for parallel content the user looks at one part at a time, such as options, plans, or days. Each child is one panel, usually a Col, labeled by the matching entry in `tabs`.; \"ListView\": A vertical list container. Wrap `ListViewItem` children as rows.; \"ListViewItem\": A row inside a ListView. Carries `_action` to make the whole row clickable and keyboard-activatable.; \"Steps\": Numbered steps to follow in order, such as instructions or a how-to guide. Each step has a short `title` saying what to do and an optional `detail` on how.; \"Timeline\": Events in time order, each with a time or date label, such as a schedule, an itinerary, or a history.; \"Table\": Tabular data. Provide `columns` and `rows`; each row is an array of cells matching the columns.; \"Markdown\": A markdown string. Rendered as-is by default; override this component for a full markdown renderer.; \"Chart\": A chart. `variant` selects bar, line, sparkline, or area rendering. Provide `data` for a single series, or `series` for multiple named series (`series` takes precedence over `data` when both are present). Set `stacked` to accumulate series values instead of overlaying them, and `showAxis`/`showLegend` to add y-axis ticks, x-axis point labels, and a legend.; \"Citation\": A source the answer draws on, shown as a card with its title and site that links to it. Use one per source.; \"Alert\": A highlighted message conveying urgency. `tone` drives the severity.; \"Carousel\": A horizontally scrollable group of `Card` children (max 10). Set `label` for an accessible name.; \"Icon\": A small line icon from the built-in set. `size` controls the rendered pixel size."
-            },
-            "_key": {
-              "description": "Stable identity for this UI node. Use it for list items that may reorder.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "number"
-                }
-              ]
-            },
-            "text": {
-              "description": "The heading text or number.",
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "size": {
-              "anyOf": [
-                {
-                  "description": "Heading size; defaults to `lg`.",
-                  "type": "string",
-                  "enum": [
-                    "sm",
-                    "md",
-                    "lg",
-                    "xl",
-                    "2xl",
-                    "3xl"
-                  ]
-                },
-                {
-                  "description": "Text size; defaults to `md`.",
-                  "type": "string",
-                  "enum": [
-                    "sm",
-                    "md",
-                    "lg",
-                    "xl",
-                    "2xl",
-                    "3xl"
-                  ]
-                },
-                {
-                  "description": "Size token or pixel value.",
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "enum": [
-                        "sm",
-                        "md",
-                        "lg"
-                      ]
-                    },
-                    {
-                      "type": "number"
-                    }
-                  ]
-                },
-                {
-                  "description": "Icon size; defaults to `md` (16px).",
-                  "type": "string",
-                  "enum": [
-                    "sm",
-                    "md",
-                    "lg"
-                  ]
-                }
-              ]
-            },
-            "value": {
-              "anyOf": [
-                {
-                  "description": "The text or number to display.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "The caption text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "The fact value as text or a number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Initial value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. A datetime with Z or ±HH:mm is an instant, displayed in the viewer's time zone and submitted with the same offset and precision. A datetime without an offset is local and submitted unchanged. An empty datetime submits with the viewer's offset and seconds.",
-                  "type": "string"
-                },
-                {
-                  "description": "Badge text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "type": "string",
-                  "description": "Markdown source."
-                }
-              ]
-            },
-            "weight": {
-              "description": "Font weight.",
-              "type": "string",
-              "enum": [
-                "normal",
-                "medium",
-                "semibold",
-                "bold"
-              ]
-            },
-            "color": {
-              "anyOf": [
-                {
-                  "description": "Foreground color token.",
-                  "type": "string",
-                  "enum": [
-                    "emphasis",
-                    "secondary",
-                    "alpha-70",
-                    "white",
-                    "white-70",
-                    "white-50"
-                  ]
-                },
-                {
-                  "description": "Series color (single-series mode only). One of `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, or `white-50`, matching Text's `color` tokens; other values have no visual effect.",
-                  "type": "string"
-                }
-              ]
-            },
-            "src": {
-              "type": "string",
-              "description": "Image URL, taken from a tool result or the user; never invent one."
-            },
-            "alt": {
-              "type": "string",
-              "description": "Alt text for accessibility."
-            },
-            "round": {
-              "description": "Render as a circular avatar (fully rounded, cropped to a square).",
-              "type": "boolean"
-            },
-            "flush": {
-              "description": "Whether the divider spans the full width with no inset.",
-              "type": "boolean"
-            },
-            "code": {
-              "type": "string",
-              "description": "Mermaid source, such as `flowchart LR` followed by `A[Order] --> B[Ship]`."
-            },
-            "title": {
-              "anyOf": [
-                {
-                  "description": "A caption for the diagram, as text or a number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Optional card title text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "The source's title as text or a number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Alert title text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                }
-              ]
-            },
-            "places": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "label": {
-                    "type": "string",
-                    "description": "The place's name."
-                  },
-                  "lat": {
-                    "type": "number",
-                    "description": "Latitude in degrees."
-                  },
-                  "lng": {
-                    "type": "number",
-                    "description": "Longitude in degrees."
-                  },
-                  "detail": {
-                    "description": "A short note about the place.",
+          "$ref": "#/$defs/node"
+        }
+      }
+    },
+    "required": [
+      "question"
+    ],
+    "additionalProperties": true,
+    "$defs": {
+      "node": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
                     "type": "string"
+                  },
+                  {
+                    "type": "number"
                   }
-                },
-                "required": [
-                  "label",
-                  "lat",
-                  "lng"
                 ]
               },
-              "description": "The places, in order."
-            },
-            "route": {
-              "description": "Draw a line through the places in order.",
-              "type": "boolean"
-            },
-            "label": {
-              "anyOf": [
-                {
-                  "description": "The fact label (key) as text or a number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Button label text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Accessible label for the control.",
-                  "type": "string"
-                },
-                {
-                  "description": "Label text or number next to the checkbox.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Accessible name for the group.",
-                  "type": "string"
-                },
-                {
-                  "description": "Accessible name as text or a number for the row of tabs.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Accessible label for the carousel.",
-                  "type": "string"
-                }
-              ]
-            },
-            "delta": {
-              "description": "Change from before.",
-              "type": "string"
-            },
-            "trend": {
-              "description": "Change direction.",
-              "type": "string",
-              "enum": [
-                "up",
-                "down",
-                "flat"
-              ]
-            },
-            "upIsGood": {
-              "description": "Whether up is good.",
-              "type": "boolean"
-            },
-            "buttonStyle": {
-              "description": "Visual style.",
-              "type": "string",
-              "enum": [
-                "primary",
-                "secondary",
-                "outline",
-                "ghost",
-                "danger"
-              ]
-            },
-            "block": {
-              "description": "Whether the button spans the full width.",
-              "type": "boolean"
-            },
-            "submit": {
-              "description": "Render as a submit button for an ancestor Form/Card instead of a click button.",
-              "type": "boolean"
-            },
-            "undoable": {
-              "description": "Delay the action with an undo control, for sends and other hard-to-reverse actions.",
-              "type": "boolean"
-            },
-            "options": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "label": {
-                        "type": "string"
-                      },
-                      "value": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "label",
-                      "value"
-                    ]
-                  },
-                  "description": "Selectable options."
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "label": {
-                        "type": "string"
-                      },
-                      "value": {
-                        "type": "string"
-                      },
-                      "description": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "label",
-                      "value"
-                    ]
-                  },
-                  "description": "Selectable options."
-                }
-              ]
-            },
-            "placeholder": {
-              "anyOf": [
-                {
-                  "description": "Placeholder text or number shown when nothing is selected.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Placeholder text.",
-                  "type": "string"
-                }
-              ]
-            },
-            "name": {
-              "anyOf": [
-                {
-                  "description": "Field name used inside a Form.",
-                  "type": "string"
-                },
-                {
-                  "type": "string",
-                  "enum": [
-                    "sun",
-                    "moon",
-                    "cloud",
-                    "rain",
-                    "snow",
-                    "wind",
-                    "play",
-                    "pause",
-                    "check",
-                    "x",
-                    "star",
-                    "heart",
-                    "arrow-right",
-                    "arrow-up-right",
-                    "chevron-right",
-                    "calendar",
-                    "clock",
-                    "map-pin",
-                    "plane",
-                    "truck",
-                    "credit-card",
-                    "user",
-                    "search",
-                    "bell"
-                  ],
-                  "description": "Which built-in icon to render."
-                }
-              ]
-            },
-            "defaultValue": {
-              "anyOf": [
-                {
-                  "description": "Initially selected value.",
-                  "type": "string"
-                },
-                {
-                  "description": "Initial text.",
-                  "type": "string"
-                },
-                {
-                  "description": "Initial value.",
-                  "type": "number"
-                },
-                {
-                  "description": "Initially checked values.",
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              ]
-            },
-            "required": {
-              "anyOf": [
-                {
-                  "description": "Require a selection in a form.",
-                  "type": "boolean"
-                },
-                {
-                  "description": "Require a value in a form.",
-                  "type": "boolean"
-                },
-                {
-                  "description": "Require a date or time in a form.",
-                  "type": "boolean"
-                },
-                {
-                  "description": "Require the checkbox to be checked.",
-                  "type": "boolean"
-                },
-                {
-                  "description": "Require a selected option in a form.",
-                  "type": "boolean"
-                },
-                {
-                  "description": "Require at least one checked option in a form.",
-                  "type": "boolean"
-                }
-              ]
-            },
-            "inputType": {
-              "anyOf": [
-                {
-                  "description": "Single-line input type. Values remain strings.",
-                  "type": "string",
-                  "enum": [
-                    "text",
-                    "password",
-                    "number"
-                  ]
-                },
-                {
-                  "description": "Temporal input type. Defaults to \"date\". Values remain strings.",
-                  "type": "string",
-                  "enum": [
-                    "date",
-                    "datetime",
-                    "time"
-                  ]
-                }
-              ]
-            },
-            "multiline": {
-              "description": "Render a textarea instead of a single-line input; ignored when `inputType` is `\"password\"` or `\"number\"`.",
-              "type": "boolean"
-            },
-            "minLength": {
-              "description": "Minimum text length.",
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 9007199254740991
-            },
-            "maxLength": {
-              "description": "Maximum text length.",
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 9007199254740991
-            },
-            "min": {
-              "anyOf": [
-                {
-                  "description": "Minimum numeric value for a number input.",
-                  "type": "number"
-                },
-                {
-                  "description": "Minimum value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. Datetimes with Z or ±HH:mm are converted to the viewer's time zone.",
-                  "type": "string"
-                },
-                {
-                  "type": "number",
-                  "description": "Minimum value."
-                }
-              ]
-            },
-            "max": {
-              "anyOf": [
-                {
-                  "description": "Maximum numeric value for a number input.",
-                  "type": "number"
-                },
-                {
-                  "description": "Maximum value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. Datetimes with Z or ±HH:mm are converted to the viewer's time zone.",
-                  "type": "string"
-                },
-                {
-                  "type": "number",
-                  "description": "Maximum value."
-                }
-              ]
-            },
-            "defaultChecked": {
-              "description": "Whether the checkbox starts checked.",
-              "type": "boolean"
-            },
-            "variant": {
-              "anyOf": [
-                {
-                  "description": "Whether to render a checkbox or switch.",
-                  "type": "string",
-                  "enum": [
-                    "checkbox",
-                    "switch"
-                  ]
-                },
-                {
-                  "description": "Visual variant token.",
-                  "type": "string"
-                },
-                {
-                  "type": "string",
-                  "enum": [
-                    "bar",
-                    "line",
-                    "sparkline",
-                    "area"
-                  ],
-                  "description": "Chart variant."
-                }
-              ]
-            },
-            "step": {
-              "description": "Value increment. Defaults to 1.",
-              "type": "number"
-            },
-            "unit": {
-              "description": "Unit shown with the value.",
-              "type": "string"
-            },
-            "progress": {
-              "description": "Show how many options are checked, with a progress bar.",
-              "type": "boolean"
-            },
-            "gap": {
-              "description": "Gap between children in 4px units. 0 to 8 is the supported range.",
-              "type": "number",
-              "minimum": 0,
-              "maximum": 8
-            },
-            "padding": {
-              "description": "Padding in 4px units (e.g. 2 = 8px). 0 to 8 is the supported range.",
-              "type": "number",
-              "minimum": 0,
-              "maximum": 8
-            },
-            "background": {
-              "anyOf": [
-                {
-                  "description": "Background color or gradient. Resource-loading functions and CSS escapes are ignored. Setting this also switches the card's own text to white, since a custom background makes the card a tinted surface; children can still opt into a different color explicitly.",
-                  "type": "string"
-                },
-                {
-                  "description": "Background color or gradient. Resource-loading functions and CSS escapes are ignored.",
-                  "type": "string"
-                }
-              ]
-            },
-            "asForm": {
-              "description": "Render as a form; submitting it fires `confirm._action`, or the Card's own `_action` when `confirm` has none, with every named child control's value keyed by `name`.",
-              "type": "boolean"
-            },
-            "confirm": {
-              "description": "Confirm button shown in the footer.",
-              "type": "object",
-              "properties": {
-                "label": {
-                  "description": "Footer button label text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "_action": {
-                  "description": "Action fired when the button is activated.",
-                  "type": "object",
-                  "properties": {
-                    "type": {
-                      "type": "string",
-                      "description": "The action type, resolved by the host's action registry."
-                    }
-                  },
-                  "required": [
-                    "type"
-                  ],
-                  "additionalProperties": {}
-                }
+              "_action": {
+                "$ref": "#/$defs/action"
               },
-              "required": [
-                "label"
-              ]
-            },
-            "cancel": {
-              "description": "Cancel button shown in the footer.",
-              "type": "object",
-              "properties": {
-                "label": {
-                  "description": "Footer button label text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "_action": {
-                  "description": "Action fired when the button is activated.",
-                  "type": "object",
-                  "properties": {
-                    "type": {
-                      "type": "string",
-                      "description": "The action type, resolved by the host's action registry."
-                    }
-                  },
-                  "required": [
-                    "type"
-                  ],
-                  "additionalProperties": {}
-                }
+              "children": {
+                "$ref": "#/$defs/children"
               },
-              "required": [
-                "label"
-              ]
-            },
-            "align": {
-              "description": "Cross-axis alignment.",
-              "type": "string",
-              "enum": [
-                "start",
-                "center",
-                "end"
-              ]
-            },
-            "justify": {
-              "description": "Main-axis distribution.",
-              "type": "string",
-              "enum": [
-                "start",
-                "center",
-                "end",
-                "between"
-              ]
-            },
-            "width": {
-              "description": "Width; a number is pixels, a string is a CSS length such as \"50%\" or \"12rem\".",
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "height": {
-              "description": "Height; a number is pixels, a string is a CSS length such as \"1.5rem\".",
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "radius": {
-              "description": "Corner radius; \"full\" is a pill/circle, a number is pixels.",
-              "anyOf": [
-                {
-                  "type": "string",
-                  "const": "full"
-                },
-                {
-                  "type": "number"
-                }
-              ]
-            },
-            "tabs": {
-              "type": "array",
-              "items": {
+              "_type": {
+                "const": "Header"
+              },
+              "text": {
+                "description": "The heading text or number.",
                 "type": [
                   "string",
                   "number"
                 ]
               },
-              "description": "Tab labels as text or numbers, one per child panel, in order."
+              "size": {
+                "description": "Heading size; defaults to `lg`.",
+                "type": "string",
+                "enum": [
+                  "sm",
+                  "md",
+                  "lg",
+                  "xl",
+                  "2xl",
+                  "3xl"
+                ]
+              }
             },
-            "steps": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "title": {
-                    "description": "What to do, in a few words, as text or a number.",
-                    "type": [
-                      "string",
-                      "number"
+            "required": [
+              "_type",
+              "text"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Text"
+              },
+              "value": {
+                "description": "The text or number to display.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "size": {
+                "description": "Text size; defaults to `md`.",
+                "type": "string",
+                "enum": [
+                  "sm",
+                  "md",
+                  "lg",
+                  "xl",
+                  "2xl",
+                  "3xl"
+                ]
+              },
+              "weight": {
+                "description": "Font weight.",
+                "type": "string",
+                "enum": [
+                  "normal",
+                  "medium",
+                  "semibold",
+                  "bold"
+                ]
+              },
+              "color": {
+                "description": "Foreground color token.",
+                "type": "string",
+                "enum": [
+                  "emphasis",
+                  "secondary",
+                  "alpha-70",
+                  "white",
+                  "white-70",
+                  "white-50"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Caption"
+              },
+              "value": {
+                "description": "The caption text or number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Image"
+              },
+              "src": {
+                "type": "string",
+                "description": "Image URL, taken from a tool result or the user; never invent one."
+              },
+              "alt": {
+                "type": "string",
+                "description": "Alt text for accessibility."
+              },
+              "size": {
+                "description": "Size token or pixel value.",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "sm",
+                      "md",
+                      "lg"
                     ]
                   },
-                  "detail": {
-                    "description": "How to do it, or what to watch for, as text or a number.",
-                    "type": [
-                      "string",
-                      "number"
-                    ]
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "round": {
+                "description": "Render as a circular avatar (fully rounded, cropped to a square).",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type",
+              "src",
+              "alt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Divider"
+              },
+              "flush": {
+                "description": "Whether the divider spans the full width with no inset.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Diagram"
+              },
+              "code": {
+                "type": "string",
+                "description": "Mermaid source, such as `flowchart LR` followed by `A[Order] --> B[Ship]`."
+              },
+              "title": {
+                "description": "A caption for the diagram, as text or a number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "code"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Map"
+              },
+              "places": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "description": "The place's name."
+                    },
+                    "lat": {
+                      "type": "number",
+                      "description": "Latitude in degrees."
+                    },
+                    "lng": {
+                      "type": "number",
+                      "description": "Longitude in degrees."
+                    },
+                    "detail": {
+                      "description": "A short note about the place.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "lat",
+                    "lng"
+                  ]
+                },
+                "description": "The places, in order."
+              },
+              "route": {
+                "description": "Draw a line through the places in order.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type",
+              "places"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Fact"
+              },
+              "label": {
+                "description": "The fact label (key) as text or a number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "value": {
+                "description": "The fact value as text or a number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "delta": {
+                "description": "Change from before.",
+                "type": "string"
+              },
+              "trend": {
+                "description": "Change direction.",
+                "type": "string",
+                "enum": [
+                  "up",
+                  "down",
+                  "flat"
+                ]
+              },
+              "upIsGood": {
+                "description": "Whether up is good.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type",
+              "label",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Button"
+              },
+              "label": {
+                "description": "Button label text or number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "buttonStyle": {
+                "description": "Visual style.",
+                "type": "string",
+                "enum": [
+                  "primary",
+                  "secondary",
+                  "outline",
+                  "ghost",
+                  "danger"
+                ]
+              },
+              "block": {
+                "description": "Whether the button spans the full width.",
+                "type": "boolean"
+              },
+              "submit": {
+                "description": "Render as a submit button for an ancestor Form/Card instead of a click button.",
+                "type": "boolean"
+              },
+              "undoable": {
+                "description": "Delay the action with an undo control, for sends and other hard-to-reverse actions.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type",
+              "label"
+            ],
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "_action"
+                ]
+              },
+              {
+                "properties": {
+                  "submit": {
+                    "const": true
                   }
                 },
                 "required": [
-                  "title"
+                  "submit"
                 ]
-              },
-              "description": "The steps, in order."
-            },
-            "items": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "time": {
-                    "description": "When it happens, as the user should read it, such as `Day 1`, `6:00 pm`, or `1969`, as text or a number.",
-                    "type": [
-                      "string",
-                      "number"
-                    ]
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
                   },
-                  "title": {
-                    "description": "What happens, as text or a number.",
-                    "type": [
-                      "string",
-                      "number"
-                    ]
-                  },
-                  "detail": {
-                    "description": "More about it, as text or a number.",
-                    "type": [
-                      "string",
-                      "number"
-                    ]
+                  {
+                    "type": "number"
                   }
-                },
-                "required": [
-                  "time",
-                  "title"
                 ]
               },
-              "description": "The events, in time order."
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Select"
+              },
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value"
+                  ]
+                },
+                "description": "Selectable options."
+              },
+              "placeholder": {
+                "description": "Placeholder text or number shown when nothing is selected.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "label": {
+                "description": "Accessible label for the control.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "defaultValue": {
+                "description": "Initially selected value.",
+                "type": "string"
+              },
+              "required": {
+                "description": "Require a selection in a form.",
+                "type": "boolean"
+              }
             },
-            "columns": {
-              "description": "Column definitions.",
-              "type": "array",
-              "items": {
+            "required": [
+              "_type",
+              "options"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Input"
+              },
+              "inputType": {
+                "description": "Single-line input type. Values remain strings.",
+                "type": "string",
+                "enum": [
+                  "text",
+                  "password",
+                  "number"
+                ]
+              },
+              "placeholder": {
+                "description": "Placeholder text.",
+                "type": "string"
+              },
+              "multiline": {
+                "description": "Render a textarea instead of a single-line input; ignored when `inputType` is `\"password\"` or `\"number\"`.",
+                "type": "boolean"
+              },
+              "label": {
+                "description": "Accessible label for the control.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "defaultValue": {
+                "description": "Initial text.",
+                "type": "string"
+              },
+              "required": {
+                "description": "Require a value in a form.",
+                "type": "boolean"
+              },
+              "minLength": {
+                "description": "Minimum text length.",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "maxLength": {
+                "description": "Maximum text length.",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "min": {
+                "description": "Minimum numeric value for a number input.",
+                "type": "number"
+              },
+              "max": {
+                "description": "Maximum numeric value for a number input.",
+                "type": "number"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "DatePicker"
+              },
+              "inputType": {
+                "description": "Temporal input type. Defaults to \"date\". Values remain strings.",
+                "type": "string",
+                "enum": [
+                  "date",
+                  "datetime",
+                  "time"
+                ]
+              },
+              "value": {
+                "description": "Initial value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. A datetime with Z or ±HH:mm is an instant, displayed in the viewer's time zone and submitted with the same offset and precision. A datetime without an offset is local and submitted unchanged. An empty datetime submits with the viewer's offset and seconds.",
+                "type": "string"
+              },
+              "min": {
+                "description": "Minimum value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. Datetimes with Z or ±HH:mm are converted to the viewer's time zone.",
+                "type": "string"
+              },
+              "max": {
+                "description": "Maximum value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. Datetimes with Z or ±HH:mm are converted to the viewer's time zone.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Accessible label for the control.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "required": {
+                "description": "Require a date or time in a form.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Checkbox"
+              },
+              "label": {
+                "description": "Label text or number next to the checkbox.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "required": {
+                "description": "Require the checkbox to be checked.",
+                "type": "boolean"
+              },
+              "defaultChecked": {
+                "description": "Whether the checkbox starts checked.",
+                "type": "boolean"
+              },
+              "variant": {
+                "description": "Whether to render a checkbox or switch.",
+                "type": "string",
+                "enum": [
+                  "checkbox",
+                  "switch"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "label"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Slider"
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Accessible label for the control.",
+                "type": "string"
+              },
+              "min": {
+                "type": "number",
+                "description": "Minimum value."
+              },
+              "max": {
+                "type": "number",
+                "description": "Maximum value."
+              },
+              "step": {
+                "description": "Value increment. Defaults to 1.",
+                "type": "number"
+              },
+              "defaultValue": {
+                "description": "Initial value.",
+                "type": "number"
+              },
+              "unit": {
+                "description": "Unit shown with the value.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "_type",
+              "min",
+              "max"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "RadioGroup"
+              },
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value"
+                  ]
+                },
+                "description": "Selectable options."
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Accessible name for the group.",
+                "type": "string"
+              },
+              "defaultValue": {
+                "description": "Initially selected value.",
+                "type": "string"
+              },
+              "required": {
+                "description": "Require a selected option in a form.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type",
+              "options"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "CheckboxGroup"
+              },
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value"
+                  ]
+                },
+                "description": "Selectable options."
+              },
+              "name": {
+                "description": "Field name used inside a Form.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Accessible name for the group.",
+                "type": "string"
+              },
+              "defaultValue": {
+                "description": "Initially checked values.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "progress": {
+                "description": "Show how many options are checked, with a progress bar.",
+                "type": "boolean"
+              },
+              "required": {
+                "description": "Require at least one checked option in a form.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type",
+              "options"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Form"
+              },
+              "gap": {
+                "description": "Gap between children in 4px units. 0 to 8 is the supported range.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 8
+              }
+            },
+            "required": [
+              "_type",
+              "_action"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Card"
+              },
+              "title": {
+                "description": "Optional card title text or number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "padding": {
+                "description": "Padding in 4px units (e.g. 2 = 8px). 0 to 8 is the supported range.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "background": {
+                "description": "Background color or gradient. Resource-loading functions and CSS escapes are ignored. Setting this also switches the card's own text to white, since a custom background makes the card a tinted surface; children can still opt into a different color explicitly.",
+                "type": "string"
+              },
+              "asForm": {
+                "description": "Render as a form; submitting it fires `confirm._action`, or the Card's own `_action` when `confirm` has none, with every named child control's value keyed by `name`.",
+                "type": "boolean"
+              },
+              "confirm": {
+                "description": "Confirm button shown in the footer.",
                 "type": "object",
                 "properties": {
                   "label": {
-                    "type": "string",
-                    "description": "Column header label."
-                  },
-                  "align": {
-                    "description": "Cell alignment.",
-                    "type": "string",
-                    "enum": [
-                      "start",
-                      "end"
+                    "description": "Footer button label text or number.",
+                    "type": [
+                      "string",
+                      "number"
                     ]
                   },
-                  "format": {
-                    "description": "Cell value format.",
+                  "_action": {
+                    "description": "Action fired when the button is activated.",
                     "type": "object",
                     "properties": {
-                      "kind": {
+                      "type": {
                         "type": "string",
-                        "enum": [
-                          "number",
-                          "currency",
-                          "percent",
-                          "date"
-                        ],
-                        "description": "Format kind. `percent` takes a fraction, so 0.25 renders as 25%."
-                      },
-                      "currency": {
-                        "description": "Currency code.",
-                        "type": "string"
-                      },
-                      "decimals": {
-                        "description": "Decimal places.",
-                        "type": "number"
+                        "description": "The action type, resolved by the host's action registry."
                       }
                     },
                     "required": [
-                      "kind"
+                      "type"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "label"
+                ]
+              },
+              "cancel": {
+                "description": "Cancel button shown in the footer.",
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "description": "Footer button label text or number.",
+                    "type": [
+                      "string",
+                      "number"
                     ]
+                  },
+                  "_action": {
+                    "description": "Action fired when the button is activated.",
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "description": "The action type, resolved by the host's action registry."
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ],
+                    "additionalProperties": {}
                   }
                 },
                 "required": [
@@ -888,1175 +1121,943 @@
                 ]
               }
             },
-            "rows": {
-              "description": "Rows of cells.",
-              "type": "array",
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Col"
+              },
+              "gap": {
+                "description": "Gap between children in 4px units. 0 to 8 is the supported range.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "align": {
+                "description": "Cross-axis alignment.",
+                "type": "string",
+                "enum": [
+                  "start",
+                  "center",
+                  "end"
+                ]
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Row"
+              },
+              "gap": {
+                "description": "Gap between children in 4px units. 0 to 8 is the supported range.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "align": {
+                "description": "Cross-axis alignment.",
+                "type": "string",
+                "enum": [
+                  "start",
+                  "center",
+                  "end"
+                ]
+              },
+              "justify": {
+                "description": "Main-axis distribution.",
+                "type": "string",
+                "enum": [
+                  "start",
+                  "center",
+                  "end",
+                  "between"
+                ]
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Spacer"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Badge"
+              },
+              "value": {
+                "description": "Badge text or number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "variant": {
+                "description": "Visual variant token.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "_type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Box"
+              },
+              "width": {
+                "description": "Width; a number is pixels, a string is a CSS length such as \"50%\" or \"12rem\".",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "height": {
+                "description": "Height; a number is pixels, a string is a CSS length such as \"1.5rem\".",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "radius": {
+                "description": "Corner radius; \"full\" is a pill/circle, a number is pixels.",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "const": "full"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "background": {
+                "description": "Background color or gradient. Resource-loading functions and CSS escapes are ignored.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Tabs"
+              },
+              "tabs": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "description": "Tab labels as text or numbers, one per child panel, in order."
+              },
+              "label": {
+                "description": "Accessible name as text or a number for the row of tabs.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "tabs"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "ListView"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "ListViewItem"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Steps"
+              },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "description": "What to do, in a few words, as text or a number.",
+                      "type": [
+                        "string",
+                        "number"
+                      ]
+                    },
+                    "detail": {
+                      "description": "How to do it, or what to watch for, as text or a number.",
+                      "type": [
+                        "string",
+                        "number"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ]
+                },
+                "description": "The steps, in order."
+              }
+            },
+            "required": [
+              "_type",
+              "steps"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Timeline"
+              },
               "items": {
                 "type": "array",
                 "items": {
-                  "description": "A cell value.",
-                  "type": [
-                    "string",
-                    "number",
-                    "boolean"
+                  "type": "object",
+                  "properties": {
+                    "time": {
+                      "description": "When it happens, as the user should read it, such as `Day 1`, `6:00 pm`, or `1969`, as text or a number.",
+                      "type": [
+                        "string",
+                        "number"
+                      ]
+                    },
+                    "title": {
+                      "description": "What happens, as text or a number.",
+                      "type": [
+                        "string",
+                        "number"
+                      ]
+                    },
+                    "detail": {
+                      "description": "More about it, as text or a number.",
+                      "type": [
+                        "string",
+                        "number"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "time",
+                    "title"
                   ]
-                }
-              }
-            },
-            "sortable": {
-              "description": "Allow header sorting.",
-              "type": "boolean"
-            },
-            "data": {
-              "description": "Data points for a single series.",
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "label": {
-                    "description": "Point label.",
-                    "type": "string"
-                  },
-                  "value": {
-                    "type": "number",
-                    "description": "Point value."
-                  }
                 },
-                "required": [
-                  "value"
-                ]
+                "description": "The events, in time order."
               }
             },
-            "series": {
-              "description": "Multiple named series; takes precedence over `data` when present.",
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "label": {
-                    "description": "Series label, shown in the legend.",
+            "required": [
+              "_type",
+              "items"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
                     "type": "string"
                   },
-                  "color": {
-                    "description": "Series color. One of `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, or `white-50`, matching Text's `color` tokens; other values have no visual effect.",
-                    "type": "string"
-                  },
-                  "data": {
-                    "type": "array",
-                    "items": {
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Table"
+              },
+              "columns": {
+                "description": "Column definitions.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "description": "Column header label."
+                    },
+                    "align": {
+                      "description": "Cell alignment.",
+                      "type": "string",
+                      "enum": [
+                        "start",
+                        "end"
+                      ]
+                    },
+                    "format": {
+                      "description": "Cell value format.",
                       "type": "object",
                       "properties": {
-                        "label": {
-                          "description": "Point label.",
-                          "type": "string"
-                        },
-                        "value": {
-                          "type": "number",
-                          "description": "Point value."
-                        }
-                      },
-                      "required": [
-                        "value"
-                      ]
-                    },
-                    "description": "Data points for this series."
-                  }
-                },
-                "required": [
-                  "data"
-                ]
-              }
-            },
-            "stacked": {
-              "description": "Accumulate series values instead of overlaying them (bar and area variants; ignored for line and sparkline).",
-              "type": "boolean"
-            },
-            "showAxis": {
-              "description": "Show y-axis ticks and x-axis point labels.",
-              "type": "boolean"
-            },
-            "showLegend": {
-              "description": "Show a legend mapping each series to its color.",
-              "type": "boolean"
-            },
-            "url": {
-              "description": "Link to the source; only http and https links open.",
-              "type": "string"
-            },
-            "source": {
-              "description": "Where it comes from, such as a site or publication, as text or a number. Defaults to the link's domain.",
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "snippet": {
-              "description": "A short quote or summary of what the source says, as text or a number.",
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "description": {
-              "description": "Supporting description text or number.",
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "tone": {
-              "description": "Severity tone; defaults to `info`.",
-              "type": "string",
-              "enum": [
-                "info",
-                "success",
-                "warning",
-                "danger"
-              ]
-            },
-            "children": {
-              "$ref": "#/$defs/children"
-            }
-          },
-          "required": [
-            "_type"
-          ],
-          "$defs": {
-            "node": {
-              "type": "object",
-              "properties": {
-                "_type": {
-                  "type": "string",
-                  "enum": [
-                    "Header",
-                    "Text",
-                    "Caption",
-                    "Image",
-                    "Divider",
-                    "Diagram",
-                    "Map",
-                    "Fact",
-                    "Button",
-                    "Select",
-                    "Input",
-                    "DatePicker",
-                    "Checkbox",
-                    "Slider",
-                    "RadioGroup",
-                    "CheckboxGroup",
-                    "Form",
-                    "Card",
-                    "Col",
-                    "Row",
-                    "Spacer",
-                    "Badge",
-                    "Box",
-                    "Tabs",
-                    "ListView",
-                    "ListViewItem",
-                    "Steps",
-                    "Timeline",
-                    "Table",
-                    "Markdown",
-                    "Chart",
-                    "Citation",
-                    "Alert",
-                    "Carousel",
-                    "Icon"
-                  ],
-                  "description": "The component to render. \"Header\": A section heading. Renders as a bold title.; \"Text\": A run of text. Use for paragraphs, labels, or inline copy.; \"Caption\": Secondary, de-emphasized text under a primary element.; \"Image\": An image. Provide `src` and `alt` for accessibility. Put several images in a `Row` for a gallery, or a `sm` image beside text for a thumbnail.; \"Divider\": A horizontal rule between sections.; \"Diagram\": A diagram drawn from Mermaid source, such as a flowchart, a sequence of messages, or the states of a process. Keep it small and label the nodes in plain words.; \"Map\": Places on a map, such as the stops of a trip or locations to compare, with an optional route through them in order.; \"Fact\": A label/value pair, rendered as a key followed by its value. Use for compact metadata, and put an answer's key figures side by side in a `Row`.; \"Button\": A clickable button. Carries `_action` describing the side effect or resume value. Set `submit` to submit an ancestor Form/Card instead of firing `_action` on click.; \"Select\": A dropdown selector. Carries `_action` describing the on-select behavior.; \"Input\": A text input. Carries `_action` describing the on-submit behavior.; \"DatePicker\": A date, datetime, or time input. Carries `_action`, which runs once per committed value: a pick from the picker, or a typed value on blur or Enter.; \"Checkbox\": A checkbox with a label. Carries `_action` describing the on-change behavior.; \"Slider\": A numeric range control. Carries `_action` describing the committed value.; \"RadioGroup\": A group of mutually exclusive radio options. Carries `_action` describing the on-change behavior.; \"CheckboxGroup\": A group of checkbox options where any number can be checked. Set `progress` for a checklist the user works through. Carries `_action` describing the on-change behavior.; \"Form\": Wraps named child controls (Select/Input/Checkbox/RadioGroup/CheckboxGroup/DatePicker with a `name`). Carries `_action`; on submit it fires with every named control's value, keyed by `name`.; \"Card\": A module the reader scans or acts on, such as a summary, a checklist, a form, or one option in a comparison. It renders as a panel, so keep plain sections (a `Header` with `Text` or `Markdown`) outside cards, and do not wrap the whole answer in one card or nest cards. It takes on a framed surface when `background` is set, when `confirm`/`cancel` add a footer, or when it is a slot in a `Carousel`. Set `asForm` to collect named child control values on submit.; \"Col\": A vertical stack; children laid out top to bottom.; \"Row\": A horizontal row; children laid out left to right.; \"Spacer\": Empty space that pushes neighbors apart.; \"Badge\": A small labeled tag, e.g. for status or category.; \"Box\": A generic container for composition, e.g. a progress bar built from an outer track Box containing a partial-width fill Box. Size accepts numbers (pixels) and CSS lengths; background accepts colors and gradients. These render as inline styles rather than data-attribute hooks.; \"Tabs\": Panels the user switches between with tabs, one visible at a time. Use it for parallel content the user looks at one part at a time, such as options, plans, or days. Each child is one panel, usually a Col, labeled by the matching entry in `tabs`.; \"ListView\": A vertical list container. Wrap `ListViewItem` children as rows.; \"ListViewItem\": A row inside a ListView. Carries `_action` to make the whole row clickable and keyboard-activatable.; \"Steps\": Numbered steps to follow in order, such as instructions or a how-to guide. Each step has a short `title` saying what to do and an optional `detail` on how.; \"Timeline\": Events in time order, each with a time or date label, such as a schedule, an itinerary, or a history.; \"Table\": Tabular data. Provide `columns` and `rows`; each row is an array of cells matching the columns.; \"Markdown\": A markdown string. Rendered as-is by default; override this component for a full markdown renderer.; \"Chart\": A chart. `variant` selects bar, line, sparkline, or area rendering. Provide `data` for a single series, or `series` for multiple named series (`series` takes precedence over `data` when both are present). Set `stacked` to accumulate series values instead of overlaying them, and `showAxis`/`showLegend` to add y-axis ticks, x-axis point labels, and a legend.; \"Citation\": A source the answer draws on, shown as a card with its title and site that links to it. Use one per source.; \"Alert\": A highlighted message conveying urgency. `tone` drives the severity.; \"Carousel\": A horizontally scrollable group of `Card` children (max 10). Set `label` for an accessible name.; \"Icon\": A small line icon from the built-in set. `size` controls the rendered pixel size."
-                },
-                "_key": {
-                  "description": "Stable identity for this UI node. Use it for list items that may reorder.",
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "number"
-                    }
-                  ]
-                },
-                "text": {
-                  "description": "The heading text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "size": {
-                  "anyOf": [
-                    {
-                      "description": "Heading size; defaults to `lg`.",
-                      "type": "string",
-                      "enum": [
-                        "sm",
-                        "md",
-                        "lg",
-                        "xl",
-                        "2xl",
-                        "3xl"
-                      ]
-                    },
-                    {
-                      "description": "Text size; defaults to `md`.",
-                      "type": "string",
-                      "enum": [
-                        "sm",
-                        "md",
-                        "lg",
-                        "xl",
-                        "2xl",
-                        "3xl"
-                      ]
-                    },
-                    {
-                      "description": "Size token or pixel value.",
-                      "anyOf": [
-                        {
+                        "kind": {
                           "type": "string",
                           "enum": [
-                            "sm",
-                            "md",
-                            "lg"
-                          ]
+                            "number",
+                            "currency",
+                            "percent",
+                            "date"
+                          ],
+                          "description": "Format kind. `percent` takes a fraction, so 0.25 renders as 25%."
                         },
-                        {
+                        "currency": {
+                          "description": "Currency code.",
+                          "type": "string"
+                        },
+                        "decimals": {
+                          "description": "Decimal places.",
                           "type": "number"
                         }
-                      ]
-                    },
-                    {
-                      "description": "Icon size; defaults to `md` (16px).",
-                      "type": "string",
-                      "enum": [
-                        "sm",
-                        "md",
-                        "lg"
-                      ]
-                    }
-                  ]
-                },
-                "value": {
-                  "anyOf": [
-                    {
-                      "description": "The text or number to display.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "The caption text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "The fact value as text or a number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Initial value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. A datetime with Z or ±HH:mm is an instant, displayed in the viewer's time zone and submitted with the same offset and precision. A datetime without an offset is local and submitted unchanged. An empty datetime submits with the viewer's offset and seconds.",
-                      "type": "string"
-                    },
-                    {
-                      "description": "Badge text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "type": "string",
-                      "description": "Markdown source."
-                    }
-                  ]
-                },
-                "weight": {
-                  "description": "Font weight.",
-                  "type": "string",
-                  "enum": [
-                    "normal",
-                    "medium",
-                    "semibold",
-                    "bold"
-                  ]
-                },
-                "color": {
-                  "anyOf": [
-                    {
-                      "description": "Foreground color token.",
-                      "type": "string",
-                      "enum": [
-                        "emphasis",
-                        "secondary",
-                        "alpha-70",
-                        "white",
-                        "white-70",
-                        "white-50"
-                      ]
-                    },
-                    {
-                      "description": "Series color (single-series mode only). One of `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, or `white-50`, matching Text's `color` tokens; other values have no visual effect.",
-                      "type": "string"
-                    }
-                  ]
-                },
-                "src": {
-                  "type": "string",
-                  "description": "Image URL, taken from a tool result or the user; never invent one."
-                },
-                "alt": {
-                  "type": "string",
-                  "description": "Alt text for accessibility."
-                },
-                "round": {
-                  "description": "Render as a circular avatar (fully rounded, cropped to a square).",
-                  "type": "boolean"
-                },
-                "flush": {
-                  "description": "Whether the divider spans the full width with no inset.",
-                  "type": "boolean"
-                },
-                "code": {
-                  "type": "string",
-                  "description": "Mermaid source, such as `flowchart LR` followed by `A[Order] --> B[Ship]`."
-                },
-                "title": {
-                  "anyOf": [
-                    {
-                      "description": "A caption for the diagram, as text or a number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Optional card title text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "The source's title as text or a number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Alert title text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    }
-                  ]
-                },
-                "places": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "label": {
-                        "type": "string",
-                        "description": "The place's name."
-                      },
-                      "lat": {
-                        "type": "number",
-                        "description": "Latitude in degrees."
-                      },
-                      "lng": {
-                        "type": "number",
-                        "description": "Longitude in degrees."
-                      },
-                      "detail": {
-                        "description": "A short note about the place.",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "label",
-                      "lat",
-                      "lng"
-                    ]
-                  },
-                  "description": "The places, in order."
-                },
-                "route": {
-                  "description": "Draw a line through the places in order.",
-                  "type": "boolean"
-                },
-                "label": {
-                  "anyOf": [
-                    {
-                      "description": "The fact label (key) as text or a number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Button label text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Accessible label for the control.",
-                      "type": "string"
-                    },
-                    {
-                      "description": "Label text or number next to the checkbox.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Accessible name for the group.",
-                      "type": "string"
-                    },
-                    {
-                      "description": "Accessible name as text or a number for the row of tabs.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Accessible label for the carousel.",
-                      "type": "string"
-                    }
-                  ]
-                },
-                "delta": {
-                  "description": "Change from before.",
-                  "type": "string"
-                },
-                "trend": {
-                  "description": "Change direction.",
-                  "type": "string",
-                  "enum": [
-                    "up",
-                    "down",
-                    "flat"
-                  ]
-                },
-                "upIsGood": {
-                  "description": "Whether up is good.",
-                  "type": "boolean"
-                },
-                "buttonStyle": {
-                  "description": "Visual style.",
-                  "type": "string",
-                  "enum": [
-                    "primary",
-                    "secondary",
-                    "outline",
-                    "ghost",
-                    "danger"
-                  ]
-                },
-                "block": {
-                  "description": "Whether the button spans the full width.",
-                  "type": "boolean"
-                },
-                "submit": {
-                  "description": "Render as a submit button for an ancestor Form/Card instead of a click button.",
-                  "type": "boolean"
-                },
-                "undoable": {
-                  "description": "Delay the action with an undo control, for sends and other hard-to-reverse actions.",
-                  "type": "boolean"
-                },
-                "options": {
-                  "anyOf": [
-                    {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "label": {
-                            "type": "string"
-                          },
-                          "value": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "label",
-                          "value"
-                        ]
-                      },
-                      "description": "Selectable options."
-                    },
-                    {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "label": {
-                            "type": "string"
-                          },
-                          "value": {
-                            "type": "string"
-                          },
-                          "description": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "label",
-                          "value"
-                        ]
-                      },
-                      "description": "Selectable options."
-                    }
-                  ]
-                },
-                "placeholder": {
-                  "anyOf": [
-                    {
-                      "description": "Placeholder text or number shown when nothing is selected.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Placeholder text.",
-                      "type": "string"
-                    }
-                  ]
-                },
-                "name": {
-                  "anyOf": [
-                    {
-                      "description": "Field name used inside a Form.",
-                      "type": "string"
-                    },
-                    {
-                      "type": "string",
-                      "enum": [
-                        "sun",
-                        "moon",
-                        "cloud",
-                        "rain",
-                        "snow",
-                        "wind",
-                        "play",
-                        "pause",
-                        "check",
-                        "x",
-                        "star",
-                        "heart",
-                        "arrow-right",
-                        "arrow-up-right",
-                        "chevron-right",
-                        "calendar",
-                        "clock",
-                        "map-pin",
-                        "plane",
-                        "truck",
-                        "credit-card",
-                        "user",
-                        "search",
-                        "bell"
-                      ],
-                      "description": "Which built-in icon to render."
-                    }
-                  ]
-                },
-                "defaultValue": {
-                  "anyOf": [
-                    {
-                      "description": "Initially selected value.",
-                      "type": "string"
-                    },
-                    {
-                      "description": "Initial text.",
-                      "type": "string"
-                    },
-                    {
-                      "description": "Initial value.",
-                      "type": "number"
-                    },
-                    {
-                      "description": "Initially checked values.",
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    }
-                  ]
-                },
-                "required": {
-                  "anyOf": [
-                    {
-                      "description": "Require a selection in a form.",
-                      "type": "boolean"
-                    },
-                    {
-                      "description": "Require a value in a form.",
-                      "type": "boolean"
-                    },
-                    {
-                      "description": "Require a date or time in a form.",
-                      "type": "boolean"
-                    },
-                    {
-                      "description": "Require the checkbox to be checked.",
-                      "type": "boolean"
-                    },
-                    {
-                      "description": "Require a selected option in a form.",
-                      "type": "boolean"
-                    },
-                    {
-                      "description": "Require at least one checked option in a form.",
-                      "type": "boolean"
-                    }
-                  ]
-                },
-                "inputType": {
-                  "anyOf": [
-                    {
-                      "description": "Single-line input type. Values remain strings.",
-                      "type": "string",
-                      "enum": [
-                        "text",
-                        "password",
-                        "number"
-                      ]
-                    },
-                    {
-                      "description": "Temporal input type. Defaults to \"date\". Values remain strings.",
-                      "type": "string",
-                      "enum": [
-                        "date",
-                        "datetime",
-                        "time"
-                      ]
-                    }
-                  ]
-                },
-                "multiline": {
-                  "description": "Render a textarea instead of a single-line input; ignored when `inputType` is `\"password\"` or `\"number\"`.",
-                  "type": "boolean"
-                },
-                "minLength": {
-                  "description": "Minimum text length.",
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "maxLength": {
-                  "description": "Maximum text length.",
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "min": {
-                  "anyOf": [
-                    {
-                      "description": "Minimum numeric value for a number input.",
-                      "type": "number"
-                    },
-                    {
-                      "description": "Minimum value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. Datetimes with Z or ±HH:mm are converted to the viewer's time zone.",
-                      "type": "string"
-                    },
-                    {
-                      "type": "number",
-                      "description": "Minimum value."
-                    }
-                  ]
-                },
-                "max": {
-                  "anyOf": [
-                    {
-                      "description": "Maximum numeric value for a number input.",
-                      "type": "number"
-                    },
-                    {
-                      "description": "Maximum value: YYYY-MM-DD for date, HH:mm or HH:mm:ss with optional fraction of at most 9 digits for time, YYYY-MM-DDTHH:mm with optional :ss and fraction of at most 9 digits for datetime. Datetimes with Z or ±HH:mm are converted to the viewer's time zone.",
-                      "type": "string"
-                    },
-                    {
-                      "type": "number",
-                      "description": "Maximum value."
-                    }
-                  ]
-                },
-                "defaultChecked": {
-                  "description": "Whether the checkbox starts checked.",
-                  "type": "boolean"
-                },
-                "variant": {
-                  "anyOf": [
-                    {
-                      "description": "Whether to render a checkbox or switch.",
-                      "type": "string",
-                      "enum": [
-                        "checkbox",
-                        "switch"
-                      ]
-                    },
-                    {
-                      "description": "Visual variant token.",
-                      "type": "string"
-                    },
-                    {
-                      "type": "string",
-                      "enum": [
-                        "bar",
-                        "line",
-                        "sparkline",
-                        "area"
-                      ],
-                      "description": "Chart variant."
-                    }
-                  ]
-                },
-                "step": {
-                  "description": "Value increment. Defaults to 1.",
-                  "type": "number"
-                },
-                "unit": {
-                  "description": "Unit shown with the value.",
-                  "type": "string"
-                },
-                "progress": {
-                  "description": "Show how many options are checked, with a progress bar.",
-                  "type": "boolean"
-                },
-                "gap": {
-                  "description": "Gap between children in 4px units. 0 to 8 is the supported range.",
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 8
-                },
-                "padding": {
-                  "description": "Padding in 4px units (e.g. 2 = 8px). 0 to 8 is the supported range.",
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 8
-                },
-                "background": {
-                  "anyOf": [
-                    {
-                      "description": "Background color or gradient. Resource-loading functions and CSS escapes are ignored. Setting this also switches the card's own text to white, since a custom background makes the card a tinted surface; children can still opt into a different color explicitly.",
-                      "type": "string"
-                    },
-                    {
-                      "description": "Background color or gradient. Resource-loading functions and CSS escapes are ignored.",
-                      "type": "string"
-                    }
-                  ]
-                },
-                "asForm": {
-                  "description": "Render as a form; submitting it fires `confirm._action`, or the Card's own `_action` when `confirm` has none, with every named child control's value keyed by `name`.",
-                  "type": "boolean"
-                },
-                "confirm": {
-                  "description": "Confirm button shown in the footer.",
-                  "type": "object",
-                  "properties": {
-                    "label": {
-                      "description": "Footer button label text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    "_action": {
-                      "description": "Action fired when the button is activated.",
-                      "type": "object",
-                      "properties": {
-                        "type": {
-                          "type": "string",
-                          "description": "The action type, resolved by the host's action registry."
-                        }
                       },
                       "required": [
-                        "type"
-                      ],
-                      "additionalProperties": {}
+                        "kind"
+                      ]
                     }
                   },
                   "required": [
                     "label"
                   ]
-                },
-                "cancel": {
-                  "description": "Cancel button shown in the footer.",
-                  "type": "object",
-                  "properties": {
-                    "label": {
-                      "description": "Footer button label text or number.",
-                      "type": [
-                        "string",
-                        "number"
-                      ]
-                    },
-                    "_action": {
-                      "description": "Action fired when the button is activated.",
-                      "type": "object",
-                      "properties": {
-                        "type": {
-                          "type": "string",
-                          "description": "The action type, resolved by the host's action registry."
-                        }
-                      },
-                      "required": [
-                        "type"
-                      ],
-                      "additionalProperties": {}
-                    }
-                  },
-                  "required": [
-                    "label"
-                  ]
-                },
-                "align": {
-                  "description": "Cross-axis alignment.",
-                  "type": "string",
-                  "enum": [
-                    "start",
-                    "center",
-                    "end"
-                  ]
-                },
-                "justify": {
-                  "description": "Main-axis distribution.",
-                  "type": "string",
-                  "enum": [
-                    "start",
-                    "center",
-                    "end",
-                    "between"
-                  ]
-                },
-                "width": {
-                  "description": "Width; a number is pixels, a string is a CSS length such as \"50%\" or \"12rem\".",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "height": {
-                  "description": "Height; a number is pixels, a string is a CSS length such as \"1.5rem\".",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "radius": {
-                  "description": "Corner radius; \"full\" is a pill/circle, a number is pixels.",
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "const": "full"
-                    },
-                    {
-                      "type": "number"
-                    }
-                  ]
-                },
-                "tabs": {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "number"
-                    ]
-                  },
-                  "description": "Tab labels as text or numbers, one per child panel, in order."
-                },
-                "steps": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "title": {
-                        "description": "What to do, in a few words, as text or a number.",
-                        "type": [
-                          "string",
-                          "number"
-                        ]
-                      },
-                      "detail": {
-                        "description": "How to do it, or what to watch for, as text or a number.",
-                        "type": [
-                          "string",
-                          "number"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "title"
-                    ]
-                  },
-                  "description": "The steps, in order."
-                },
+                }
+              },
+              "rows": {
+                "description": "Rows of cells.",
+                "type": "array",
                 "items": {
                   "type": "array",
                   "items": {
-                    "type": "object",
-                    "properties": {
-                      "time": {
-                        "description": "When it happens, as the user should read it, such as `Day 1`, `6:00 pm`, or `1969`, as text or a number.",
-                        "type": [
-                          "string",
-                          "number"
-                        ]
-                      },
-                      "title": {
-                        "description": "What happens, as text or a number.",
-                        "type": [
-                          "string",
-                          "number"
-                        ]
-                      },
-                      "detail": {
-                        "description": "More about it, as text or a number.",
-                        "type": [
-                          "string",
-                          "number"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "time",
-                      "title"
+                    "description": "A cell value.",
+                    "type": [
+                      "string",
+                      "number",
+                      "boolean"
                     ]
+                  }
+                }
+              },
+              "sortable": {
+                "description": "Allow header sorting.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
                   },
-                  "description": "The events, in time order."
-                },
-                "columns": {
-                  "description": "Column definitions.",
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "label": {
-                        "type": "string",
-                        "description": "Column header label."
-                      },
-                      "align": {
-                        "description": "Cell alignment.",
-                        "type": "string",
-                        "enum": [
-                          "start",
-                          "end"
-                        ]
-                      },
-                      "format": {
-                        "description": "Cell value format.",
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Markdown"
+              },
+              "value": {
+                "type": "string",
+                "description": "Markdown source."
+              }
+            },
+            "required": [
+              "_type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Chart"
+              },
+              "variant": {
+                "type": "string",
+                "enum": [
+                  "bar",
+                  "line",
+                  "sparkline",
+                  "area"
+                ],
+                "description": "Chart variant."
+              },
+              "data": {
+                "description": "Data points for a single series.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "description": "Point label.",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "number",
+                      "description": "Point value."
+                    }
+                  },
+                  "required": [
+                    "value"
+                  ]
+                }
+              },
+              "series": {
+                "description": "Multiple named series; takes precedence over `data` when present.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "description": "Series label, shown in the legend.",
+                      "type": "string"
+                    },
+                    "color": {
+                      "description": "Series color. One of `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, or `white-50`, matching Text's `color` tokens; other values have no visual effect.",
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
                         "type": "object",
                         "properties": {
-                          "kind": {
-                            "type": "string",
-                            "enum": [
-                              "number",
-                              "currency",
-                              "percent",
-                              "date"
-                            ],
-                            "description": "Format kind. `percent` takes a fraction, so 0.25 renders as 25%."
-                          },
-                          "currency": {
-                            "description": "Currency code.",
+                          "label": {
+                            "description": "Point label.",
                             "type": "string"
                           },
-                          "decimals": {
-                            "description": "Decimal places.",
-                            "type": "number"
+                          "value": {
+                            "type": "number",
+                            "description": "Point value."
                           }
                         },
                         "required": [
-                          "kind"
+                          "value"
                         ]
-                      }
-                    },
-                    "required": [
-                      "label"
-                    ]
-                  }
-                },
-                "rows": {
-                  "description": "Rows of cells.",
-                  "type": "array",
-                  "items": {
-                    "type": "array",
-                    "items": {
-                      "description": "A cell value.",
-                      "type": [
-                        "string",
-                        "number",
-                        "boolean"
-                      ]
+                      },
+                      "description": "Data points for this series."
                     }
-                  }
-                },
-                "sortable": {
-                  "description": "Allow header sorting.",
-                  "type": "boolean"
-                },
-                "data": {
-                  "description": "Data points for a single series.",
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "label": {
-                        "description": "Point label.",
-                        "type": "string"
-                      },
-                      "value": {
-                        "type": "number",
-                        "description": "Point value."
-                      }
-                    },
-                    "required": [
-                      "value"
-                    ]
-                  }
-                },
-                "series": {
-                  "description": "Multiple named series; takes precedence over `data` when present.",
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "label": {
-                        "description": "Series label, shown in the legend.",
-                        "type": "string"
-                      },
-                      "color": {
-                        "description": "Series color. One of `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, or `white-50`, matching Text's `color` tokens; other values have no visual effect.",
-                        "type": "string"
-                      },
-                      "data": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "label": {
-                              "description": "Point label.",
-                              "type": "string"
-                            },
-                            "value": {
-                              "type": "number",
-                              "description": "Point value."
-                            }
-                          },
-                          "required": [
-                            "value"
-                          ]
-                        },
-                        "description": "Data points for this series."
-                      }
-                    },
-                    "required": [
-                      "data"
-                    ]
-                  }
-                },
-                "stacked": {
-                  "description": "Accumulate series values instead of overlaying them (bar and area variants; ignored for line and sparkline).",
-                  "type": "boolean"
-                },
-                "showAxis": {
-                  "description": "Show y-axis ticks and x-axis point labels.",
-                  "type": "boolean"
-                },
-                "showLegend": {
-                  "description": "Show a legend mapping each series to its color.",
-                  "type": "boolean"
-                },
-                "url": {
-                  "description": "Link to the source; only http and https links open.",
-                  "type": "string"
-                },
-                "source": {
-                  "description": "Where it comes from, such as a site or publication, as text or a number. Defaults to the link's domain.",
-                  "type": [
-                    "string",
-                    "number"
+                  },
+                  "required": [
+                    "data"
                   ]
-                },
-                "snippet": {
-                  "description": "A short quote or summary of what the source says, as text or a number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "description": {
-                  "description": "Supporting description text or number.",
-                  "type": [
-                    "string",
-                    "number"
-                  ]
-                },
-                "tone": {
-                  "description": "Severity tone; defaults to `info`.",
-                  "type": "string",
-                  "enum": [
-                    "info",
-                    "success",
-                    "warning",
-                    "danger"
-                  ]
-                },
-                "children": {
-                  "$ref": "#/$defs/children"
                 }
               },
-              "required": [
-                "_type"
-              ]
+              "stacked": {
+                "description": "Accumulate series values instead of overlaying them (bar and area variants; ignored for line and sparkline).",
+                "type": "boolean"
+              },
+              "showAxis": {
+                "description": "Show y-axis ticks and x-axis point labels.",
+                "type": "boolean"
+              },
+              "showLegend": {
+                "description": "Show a legend mapping each series to its color.",
+                "type": "boolean"
+              },
+              "color": {
+                "description": "Series color (single-series mode only). One of `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, or `white-50`, matching Text's `color` tokens; other values have no visual effect.",
+                "type": "string"
+              }
             },
-            "children": {
-              "description": "Nested generative UI rendered inside this component.",
+            "required": [
+              "_type",
+              "variant"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Citation"
+              },
+              "title": {
+                "description": "The source's title as text or a number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "url": {
+                "description": "Link to the source; only http and https links open.",
+                "type": "string"
+              },
+              "source": {
+                "description": "Where it comes from, such as a site or publication, as text or a number. Defaults to the link's domain.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "snippet": {
+                "description": "A short quote or summary of what the source says, as text or a number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "title"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Alert"
+              },
+              "title": {
+                "description": "Alert title text or number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "description": {
+                "description": "Supporting description text or number.",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "tone": {
+                "description": "Severity tone; defaults to `info`.",
+                "type": "string",
+                "enum": [
+                  "info",
+                  "success",
+                  "warning",
+                  "danger"
+                ]
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Carousel"
+              },
+              "label": {
+                "description": "Accessible label for the carousel.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "_type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "_key": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "_action": {
+                "$ref": "#/$defs/action"
+              },
+              "children": {
+                "$ref": "#/$defs/children"
+              },
+              "_type": {
+                "const": "Icon"
+              },
+              "name": {
+                "type": "string",
+                "enum": [
+                  "sun",
+                  "moon",
+                  "cloud",
+                  "rain",
+                  "snow",
+                  "wind",
+                  "play",
+                  "pause",
+                  "check",
+                  "x",
+                  "star",
+                  "heart",
+                  "arrow-right",
+                  "arrow-up-right",
+                  "chevron-right",
+                  "calendar",
+                  "clock",
+                  "map-pin",
+                  "plane",
+                  "truck",
+                  "credit-card",
+                  "user",
+                  "search",
+                  "bell"
+                ],
+                "description": "Which built-in icon to render."
+              },
+              "size": {
+                "description": "Icon size; defaults to `md` (16px).",
+                "type": "string",
+                "enum": [
+                  "sm",
+                  "md",
+                  "lg"
+                ]
+              }
+            },
+            "required": [
+              "_type",
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "action": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "answer"
+          },
+          "value": {}
+        },
+        "required": [
+          "type"
+        ],
+        "additionalProperties": true
+      },
+      "children": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/node"
+          },
+          {
+            "type": "array",
+            "items": {
               "anyOf": [
                 {
                   "type": "string"
                 },
                 {
                   "$ref": "#/$defs/node"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "$ref": "#/$defs/node"
-                      }
-                    ]
-                  }
                 }
               ]
             }
           }
-        }
+        ]
       }
-    },
-    "required": [
-      "question"
-    ],
-    "additionalProperties": true
+    }
   }
 }
