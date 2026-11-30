@@ -336,7 +336,7 @@ async def test_duplicate_and_cross_stream_responses_are_ignored(tmp_path):
     assert service.resolve_ui_response(other, response) is False
     assert service.resolve_ui_response(session, response) is True
     assert service.resolve_ui_response(session, response) is False
-    assert await pending.future == {"value": "yes"}
+    assert pending.future.result() == {"value": "yes"}
 
 
 async def test_wrong_response_type_does_not_resolve(tmp_path):
@@ -510,3 +510,104 @@ async def test_present_handler_schedules_announcement_inside_loop(tmp_path, monk
 
     assert json.loads(result)["ok"] is True
     assert [frame for frame in session.frames if frame[0] == "tool"]
+async def test_hermes_session_alias_finds_the_active_stream(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session, "hermes-123")
+
+    assert service.find_ui_session("hermes-123") is session
+    service.unbind_ui_session(session)
+    assert service.find_ui_session("hermes-123") is None
+    assert service.find_ui_session(session.chat_id) is None
+
+
+async def test_wait_ui_call_accepts_hermes_alias_and_conversation_id(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session, "hermes-123")
+
+    task = asyncio.create_task(
+        service.wait_ui_call(
+            "prompt_user",
+            {"question": "ok?"},
+            {"session_id": "hermes-123", "tool_call_id": "c1"},
+        )
+    )
+    await asyncio.sleep(0)
+    wait_frame = next(frame for frame in session.frames if frame[0] == "wait")
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": wait_frame[1],
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        },
+    )
+    result = await asyncio.wait_for(task, timeout=1)
+    assert json.loads(result) == {"value": "yes"}
+
+
+async def test_mismatched_session_uses_the_single_live_stream(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+
+    task = asyncio.create_task(
+        service.wait_ui_call(
+            "prompt_user",
+            {"question": "ok?"},
+            {"session_id": "different-hermes-id", "tool_call_id": "c1"},
+        )
+    )
+    await asyncio.sleep(0)
+    wait_frame = next(frame for frame in session.frames if frame[0] == "wait")
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": wait_frame[1],
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        },
+    )
+    result = await asyncio.wait_for(task, timeout=1)
+    assert json.loads(result) == {"value": "yes"}
+
+
+async def test_mismatched_session_fails_closed_when_several_are_live(tmp_path):
+    service = _service(tmp_path)
+    first = _FakeUISession("node:one")
+    second = _FakeUISession("node:two")
+    service.bind_ui_session(first)
+    service.bind_ui_session(second)
+
+    result = await service.wait_ui_call(
+        "prompt_user",
+        {"question": "ok?"},
+        {"session_id": "different-hermes-id", "tool_call_id": "c1"},
+    )
+
+    assert json.loads(result) == {"ok": False, "error": "no_active_stream"}
+    assert first.frames == []
+    assert second.frames == []
+
+
+def test_hermes_session_id_reads_the_adapter_store():
+    import gateway_adapter
+
+    class Store:
+        def peek_session_id(self, key):
+            assert key == "session-key"
+            return "hermes-123"
+
+    class Adapter:
+        _session_store = Store()
+
+        def _source_session_key(self, source):
+            assert source == "source"
+            return "session-key"
+
+    assert gateway_adapter._hermes_session_id(Adapter(), "source") == "hermes-123"
+    assert gateway_adapter._hermes_session_id(object(), "source") == ""
+

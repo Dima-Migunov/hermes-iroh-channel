@@ -1620,6 +1620,7 @@ class ChannelServer:
         self.max_response_bytes = max_response_bytes
 
         self.node_id: Optional[str] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ticket: Optional[str] = None
         self._endpoint: Any = None
         self._accept_task: Optional[asyncio.Task] = None
@@ -1719,6 +1720,7 @@ class ChannelServer:
         async with self._lifecycle_lock:
             if self._endpoint is not None:
                 return
+            self._loop = asyncio.get_running_loop()
             self._handshake_semaphore = asyncio.Semaphore(
                 self.max_pending_handshakes
             )
@@ -1799,6 +1801,7 @@ class ChannelServer:
             if endpoint is not None:
                 await self._close_endpoint_quietly(endpoint)
             self._ticket = None
+            self._loop = None
             pending = [t for t in self._connection_tasks if not t.done()]
             pending.extend(t for t in self._stream_tasks if not t.done())
             for pending_task in pending:

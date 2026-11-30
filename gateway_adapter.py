@@ -8,6 +8,7 @@ in a plain Python environment. The transport contract it consumes lives in
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import dataclasses
 import hashlib
@@ -577,9 +578,18 @@ class ChannelService:
             else:
                 self._pending_tools.pop(session_id, None)
 
-    def bind_ui_session(self, session: transport.StreamSession) -> None:
-        """Make the active stream discoverable by its Hermes session id."""
+    def bind_ui_session(
+        self, session: transport.StreamSession, session_id: str = ""
+    ) -> None:
+        """Make the active stream discoverable by its stream and Hermes ids."""
         self._ui_sessions[session.chat_id] = session
+        if isinstance(session_id, str) and session_id:
+            self._ui_sessions[session_id] = session
+
+    def unbind_ui_session(self, session: transport.StreamSession) -> None:
+        for key, current in list(self._ui_sessions.items()):
+            if current is session:
+                self._ui_sessions.pop(key, None)
 
     def find_ui_session(
         self, session_id: str
@@ -590,8 +600,17 @@ class ChannelService:
         if session is not None:
             return session
         if self.server is not None:
-            return self.server.session_for(session_id)
-        return None
+            session = self.server.session_for(session_id)
+            if session is not None:
+                return session
+        # Hermes versions that do not pass the stream id in tool context leave
+        # exactly one live stream; using it is safe and avoids losing the turn.
+        live = {
+            id(candidate): candidate
+            for candidate in self._ui_sessions.values()
+            if not candidate.terminal and not candidate.cancelled
+        }
+        return next(iter(live.values())) if len(live) == 1 else None
 
     def claim_tool_call(
         self, session_id: str, tool_name: str, tool_call_id: str = ""
@@ -641,12 +660,24 @@ class ChannelService:
             tool_call_id=tool_call_id,
             mode=mode,
             response_type=UI_RESPONSE_FOR_MODE[mode],
-            future=asyncio.get_running_loop().create_future(),
+            future=concurrent.futures.Future(),
         )
         key = (id(session), request_id, tool_call_id)
         with self._pending_ui_lock:
             self._pending_ui[key] = pending
         return pending
+
+    async def _ui_emit(
+        self, session: transport.StreamSession, method: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Run one stream write on the server loop, never on a worker loop."""
+        loop = getattr(self.server, "_loop", None)
+        coro = getattr(session, method)(*args, **kwargs)
+        if loop is None or loop is asyncio.get_running_loop():
+            return await coro
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        )
 
     def resolve_ui_response(
         self, session: transport.StreamSession, frame: dict
@@ -721,11 +752,13 @@ class ChannelService:
         self, mode: str, arguments: dict, context: dict
     ) -> Optional[tuple[transport.StreamSession, str, dict]]:
         session_id = context.get("session_id") or ""
-        session = self.find_ui_session(session_id)
+        conversation_id = context.get("conversation_id") or ""
+        session = self.find_ui_session(session_id or conversation_id)
         if session is None or session.terminal or session.cancelled:
             return None
+        claim_id = session_id or conversation_id
         requested_id = context.get("tool_call_id") or ""
-        record = self.claim_tool_call(session_id, mode, requested_id)
+        record = self.claim_tool_call(claim_id, mode, requested_id)
         if record is not None:
             call_id = record.get("id") or requested_id
             arguments = record.get("arguments") or arguments
@@ -750,7 +783,9 @@ class ChannelService:
         if prepared is None:
             return
         bounded, _truncated = prepared
-        await session.emit_tool(call_id, "present", bounded, mode="present")
+        await self._ui_emit(
+            session, "emit_tool", call_id, "present", bounded, mode="present"
+        )
 
     async def wait_ui_call(
         self, mode: str, arguments: dict, context: dict
@@ -780,7 +815,9 @@ class ChannelService:
             return json.dumps(
                 {"ok": False, "error": "too_many_pending"}, separators=(",", ":")
             )
-        announced = await session.emit_tool(
+        announced = await self._ui_emit(
+            session,
+            "emit_tool",
             call_id,
             mode,
             bounded,
@@ -792,10 +829,13 @@ class ChannelService:
             return json.dumps(
                 {"ok": False, "error": "frame_rejected"}, separators=(",", ":")
             )
-        await session.emit_tool_wait(pending.request_id, call_id, mode)
+        await self._ui_emit(
+            session, "emit_tool_wait", pending.request_id, call_id, mode
+        )
         try:
             payload = await asyncio.wait_for(
-                asyncio.shield(pending.future), timeout=UI_PENDING_TIMEOUT
+                asyncio.shield(asyncio.wrap_future(pending.future)),
+                timeout=UI_PENDING_TIMEOUT,
             )
         except asyncio.TimeoutError:
             self.finish_ui_call(pending, None)
@@ -879,7 +919,7 @@ class ChannelService:
         )
         if current is None or current is session:
             self.cancel_session_ui_calls(session)
-            self._ui_sessions.pop(session.chat_id, None)
+            self.unbind_ui_session(session)
             self.router.release(session.chat_id)
             self.release_tool_tracking(session.chat_id)
 
@@ -2231,6 +2271,18 @@ async def _stage_attachments(
     return tuple(staged)
 
 
+def _hermes_session_id(adapter: Any, source: Any) -> str:
+    """Best-effort Hermes session id for a source; empty when unavailable."""
+    try:
+        key = adapter._source_session_key(source)
+        store = getattr(adapter, "_session_store", None)
+        peek = getattr(store, "peek_session_id", None)
+        value = peek(key) if callable(peek) else None
+        return value if isinstance(value, str) else ""
+    except Exception:
+        return ""
+
+
 def build_prompt_handler(
     service: ChannelService, adapter: Any, event_factory: Callable[..., Any]
 ) -> transport.PromptHandler:
@@ -2265,6 +2317,8 @@ def build_prompt_handler(
         service.router.reset(session.chat_id)
         service.release_tool_tracking(session.chat_id)
         service.bind_ui_session(session)
+        hermes_session_id = _hermes_session_id(adapter, source)
+        service.bind_ui_session(session, hermes_session_id)
 
         async def _flush_before_fail(message: str) -> str | None:
             if message not in (transport.ERR_INTERNAL, transport.ERR_TIMEOUT):
@@ -2274,6 +2328,11 @@ def build_prompt_handler(
         session.before_fail = _flush_before_fail
         try:
             await adapter.handle_message(event)
+            # Some Hermes versions assign the durable session id while handling
+            # the first prompt, so bind the alias again after dispatch.
+            service.bind_ui_session(
+                session, _hermes_session_id(adapter, source)
+            )
         except Exception:
             logger.exception("iroh prompt submission failed")
             await session.fail(transport.ERR_INTERNAL)

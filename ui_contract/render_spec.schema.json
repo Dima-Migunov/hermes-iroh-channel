@@ -4,12 +4,37 @@
   "parameters": {
     "type": "object",
     "properties": {
-      "spec": {"type": "object"},
-      "patches": {"type": "array", "items": {"type": "object"}},
-      "title": {"type": "string"},
-      "display": {"enum": ["inline", "standalone"]}
+      "spec": {
+        "type": "object"
+      },
+      "patches": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "title": {
+        "type": "string"
+      },
+      "display": {
+        "enum": [
+          "inline",
+          "standalone"
+        ]
+      }
     },
-    "anyOf": [{"required": ["spec"]}, {"required": ["patches"]}],
+    "anyOf": [
+      {
+        "required": [
+          "spec"
+        ]
+      },
+      {
+        "required": [
+          "patches"
+        ]
+      }
+    ],
     "additionalProperties": false
   }
 }

@@ -7,7 +7,7 @@ provides_tools:
   - render_spec
 provides_hooks:
   - pre_tool_call
-version: 3.0.0
+version: 3.0.1
 description: >
   Peer-to-peer Iroh channel for Hermes Agent with inbound image and file
   attachments and same-turn generative UI (present, prompt_user, render_spec).
