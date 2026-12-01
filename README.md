@@ -676,6 +676,24 @@ toolset:
   correlated `spec_validation`, and returns the client's `ok`, issues, and
   feedback so the model can repair an invalid spec in the same turn.
 
+When `prompt_user` UI is available, a model call to Hermes' built-in `clarify`
+is routed to the same interactive `prompt_user` contract: `clarify.questions[]`
+is translated (order, explicit choices, recommended-first default, `multi_select`,
+`skip`, and free-text escapes preserved), no duplicate prose or ordinary
+`clarify` tool line is emitted, the turn waits in-step for one correlated
+`answer`, and the answer (or `prompt_user`'s failure result for
+cancel/timeout/disconnect/no-stream/undeliverable, plus `invalid_arguments` for
+malformed `clarify`) is returned as the `clarify` tool result. `clarify` shadows
+the built-in only when Hermes permits plugin tool override; otherwise the
+built-in `clarify` remains. `clarify` is not interactive on this channel; the
+model is guided to use `prompt_user`.
+
+**Operator opt-in for `clarify` routing:** shadowing Hermes' built-in `clarify`
+requires `plugins.entries.iroh-channel.allow_tool_override: true` (or the
+`tools.override` capability grant) in `config.yaml`. Without it Hermes rejects
+the shadow registration, which is ignored and `prompt_user` is unaffected. No
+Hermes-core change is needed.
+
 The client answers a pending call on the same stream after the complete prompt
 request:
 
@@ -799,7 +817,8 @@ Different session ids, or different node ids, run concurrently.
 ALPN `iroh-channel/2` and hello protocol `3` are a breaking pair. The server
 rejects every connection negotiated on another ALPN, so protocol-1 and
 protocol-2 clients cannot exchange application data with it. Client and plugin
-must be released and deployed together; there is no mixed-version mode.
+must be released and deployed together; there is no mixed-version mode. The
+matching app is `hermes-iroh-app` 0.16.1; see [Paired UI release notes](#paired-ui-release-notes).
 
 | Client | Server | Behavior |
 | --- | --- | --- |
@@ -1058,6 +1077,13 @@ Protocol 3 is a breaking pair. Release notes must name the matching app and
 plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
+
+**Matching release pair:** `iroh-channel` **3.0.2** (this plugin) with
+[`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
+**0.16.1**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
+(`ui_contract/manifest.json`, contract version 1, protocol 3) are released
+together; an unpaired peer is rejected before a prompt is read. Rollback means
+downgrading both to the previous paired release.
 
 ## Tests
 

@@ -154,20 +154,34 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Hermes versions that expose `ctx.register_tool` let the plugin attempt to
-register a `present` tool for structured interactive blocks. Interactive blocks
-are available only when registration succeeds. The model calls the tool when it
-needs user input and must end its turn as instructed; a prompt beginning with
-`⟨answer⟩` is forwarded unchanged.
+Protocol-3 clients (`hermes-iroh-app` 0.16.1 paired with `iroh-channel` 3.0.2)
+receive generated-UI tools when `ctx.register_tool` is available and a valid
+generated `ui_contract/` is packaged. Interactive blocks are available only
+when registration succeeds. Three tools are registered in the `iroh`
+toolset: `present` (display-only, returns immediately), `prompt_user`
+(async, waits for one correlated `answer` and returns it in the same turn), and
+`render_spec` (async, waits for one `spec_validation` and returns issues and
+feedback in the same turn so the model can repair the spec). UI tool calls do
+not require progress-line matching; ordinary tool progress still correlates
+through the existing progress-line rules. `prompt_user` and `render_spec` do not
+end the turn; a prompt beginning with `⟨answer⟩` is forwarded unchanged and
+never resolves a pending UI call. An immediate answer on a stream whose turn is
+still busy may be rejected as `session_busy`.
 
 When registration is unavailable or fails — including an older context without a
-callable `register_tool` or a rejected registration — the platform still
-registers but interactive blocks are unavailable. Its hint omits `present` and
-the answer marker, so chat falls back to the existing plain-text behavior.
+callable `register_tool`, a rejected registration, or missing/incompatible
+generated contract artifacts — the platform still registers but interactive
+blocks are unavailable. Its hint omits the UI tools, so chat falls back to
+plain text.
 
-Delivery requires Hermes tool progress. The model must end its turn as
-instructed; an immediate answer while that turn remains active may be rejected
-as busy.
+When `prompt_user` is available, the plugin also tries to shadow Hermes'
+built-in `clarify` so `clarify` calls render as interactive `prompt_user` UI and
+are answered in the same turn (`clarify` → `prompt_user`). Hermes requires
+operator opt-in for plugin tool override: set
+`plugins.entries.iroh-channel.allow_tool_override: true` (or grant the
+`tools.override` capability) in `config.yaml`. If Hermes rejects the shadow, the
+built-in `clarify` remains and `prompt_user` is unaffected; the model is still
+guided to use `prompt_user`.
 
 ### Keep the node identity across reinstalls
 

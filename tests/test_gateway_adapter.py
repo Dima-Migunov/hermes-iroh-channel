@@ -4263,6 +4263,7 @@ def test_present_tool_registration_uses_iroh_toolset():
         "present",
         "prompt_user",
         "render_spec",
+        "clarify",
     ]
     registrations = {item["name"]: item for item in ctx.tool_registrations}
     assert registrations["present"]["schema"] is iroh_tools.PRESENT_TOOL_SCHEMA
