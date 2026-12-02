@@ -40,3 +40,7 @@ Thumbs.db
 AGENTS.md
 CLAUDE.md
 openspec/
+
+# Rust sidecar build output + local caches
+blobsd/target/
+blobsd/.cache/

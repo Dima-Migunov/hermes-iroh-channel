@@ -218,3 +218,33 @@ instead of silently changing the identity.
 | Client gets `invalid_prompt` on a valid-looking prompt | `session_id` must match `^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$` |
 | Client gets `rate_limited` | The per-node prompt rate was exceeded; wait for the 60-second window or raise `HERMES_IROH_MAX_PROMPTS_PER_MINUTE` |
 | Client gets `response_too_large` | The reply exceeded the per-turn cap; raise `HERMES_IROH_MAX_RESPONSE_BYTES` |
+
+---
+
+### Optional: outbound file delivery (`serve_files` + `blobs-out`)
+
+Disabled by default and fail-closed. To enable:
+
+1. Build/install the `blobsd` sidecar binary (`blobsd/` crate; release binaries
+   per platform; `blobsd --help`). See `blobsd/README.md` and
+   `blobsd/systemd/blobsd.service`.
+2. Run `blobsd --root <served read-only dir> --key <state>/files.key
+   --socket <state>/blobsd.sock --allowlist <state>/allowlist.json`
+   (+ `HERMES_IROH_ALLOWLIST` env union). `files.key` is created once,
+   owner-only `0600`, no symlink; **allowlist its node id** as well as each
+   client's. Socket is loopback-only.
+3. Set `files_dir` (served root) and `blobsd_socket` (default
+   `~/.hermes/plugins/iroh-channel/blobsd.sock`; env `HERMES_IROH_FILES_DIR`,
+   `HERMES_IROH_BLOBSD_SOCKET`). Caps: 10 paths/call, caption ≤2000,
+   max file 256 GiB (`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`), 2 concurrent
+   downloads/node (client-enforced).
+4. Restart the gateway. `serve_files` is registered and `blobs-out` advertised
+   only when `files_dir` is readable, the sidecar is reachable, its ALPN
+   matches, and its node id is allowlisted; otherwise text-only chat still
+   works and the legacy "file delivery is not supported" guidance remains.
+
+| Issue | Solution |
+|-------|----------|
+| `serve_files` not registered | `files_dir` unset/unreadable, `blobsd` not reachable at `blobsd_socket`, ALPN mismatch, or sidecar node id not allowlisted |
+| `blobs-out` not advertised | Sidecar unhealthy at handshake time; check `blobsd` logs, key perms, allowlist |
+| Model can't find a file | Use a path relative to `files_dir`, no `..`, no absolute paths; archive directories first; it must be a regular file, symlink escapes rejected |

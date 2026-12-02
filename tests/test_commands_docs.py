@@ -199,7 +199,7 @@ def test_readme_documents_all_delivery_limitations():
     readme = README.read_text(encoding="utf-8")
 
     for phrase in (
-        "Inbound attachments only",
+        "Inbound attachments",
         "No typing indicators",
         "No editing or deletion",
         "No unsolicited messages",

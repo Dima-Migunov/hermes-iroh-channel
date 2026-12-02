@@ -31,11 +31,20 @@ logger = logging.getLogger(__name__)
 ALPN = b"iroh-channel/2"
 HELLO_PROTOCOL = 3
 HELLO_FEATURES = ("attachments", "generative-ui", "ui-control")
+# Server-advertised capability (and client-advertised opt-in) for outbound
+# file delivery over the `serve_files` tool + `file_ref` frames.
+BLOBS_OUT_FEATURE = "blobs-out"
 DEFAULT_SESSION_ID = "default"
 
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_DELTA_BYTES = 16 * 1024
 MAX_TOOL_FRAME_BYTES = 16 * 1024
+# `file_ref` outbound-file frames share the ordinary 64 KiB JSON-line cap.
+MAX_FILE_REF_BYTES = 64 * 1024
+FILE_REF_ID_MAX = 64
+FILE_REF_NAME_MAX = 255
+FILE_REF_MIME_MAX = 255
+FILE_REF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # UI tool/wait/result and client ui_response frames use a separate 256 KiB cap.
 MAX_UI_FRAME_BYTES = 256 * 1024
 UI_TOOL_MODES = frozenset({"present", "prompt_user", "render_spec"})
@@ -895,6 +904,107 @@ def tool_result_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
     }
 
 
+def _valid_file_ref_name(name: Any) -> bool:
+    """Display-only basename: 1-255 chars, no separators, no `.`/`..`, no control."""
+    if not isinstance(name, str) or not name:
+        return False
+    if len(name) > FILE_REF_NAME_MAX:
+        return False
+    if name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name:
+        return False
+    if _contains_control_characters(name):
+        return False
+    return True
+
+
+def file_ref_frame(
+    *,
+    frame_id: str,
+    tool_call_id: str,
+    name: str,
+    mime: str,
+    size: int,
+    ticket: str,
+) -> Optional[dict]:
+    """Build one bounded ``file_ref`` frame, or None when it cannot be sent safely.
+
+    The ticket is a bearer credential carried ONLY inside this frame; it is
+    never logged. `name` is a display basename; no absolute paths are included.
+    """
+    frame = {
+        "type": "file_ref",
+        "id": frame_id,
+        "tool_call_id": tool_call_id,
+        "name": name,
+        "mime": mime,
+        "size": size,
+        "ticket": ticket,
+    }
+    if not validate_file_ref(frame):
+        return None
+    try:
+        encoded = encode_frame(frame)
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) > MAX_FILE_REF_BYTES:
+        return None
+    return frame
+
+
+def validate_file_ref(frame: Any) -> bool:
+    """Validate a `file_ref` frame against the protocol field table."""
+    if not isinstance(frame, dict):
+        return False
+    if frame.get("type") != "file_ref":
+        return False
+    frame_id = frame.get("id")
+    if not isinstance(frame_id, str) or not FILE_REF_ID_RE.match(frame_id):
+        return False
+    tool_call_id = frame.get("tool_call_id")
+    if not isinstance(tool_call_id, str) or not tool_call_id:
+        return False
+    if len(tool_call_id) > 256 or _contains_control_characters(tool_call_id):
+        return False
+    if not _valid_file_ref_name(frame.get("name")):
+        return False
+    mime = frame.get("mime")
+    if not isinstance(mime, str) or not mime or len(mime) > FILE_REF_MIME_MAX:
+        return False
+    if _contains_control_characters(mime):
+        return False
+    size = frame.get("size")
+    if type(size) is not int or size <= 0:
+        return False
+    ticket = frame.get("ticket")
+    if not isinstance(ticket, str) or not ticket:
+        return False
+    return True
+
+
+def parse_file_ref(raw: bytes) -> Optional[dict]:
+    """Parse one `file_ref` line; None on malformed/oversized (turn unaffected)."""
+    if len(raw) > MAX_FILE_REF_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not validate_file_ref(payload):
+        return None
+    # `id` uniqueness is enforced per-stream by the emitter; here just shape.
+    return payload
+
+
 def parse_ui_response(raw: bytes) -> Optional[dict]:
     """Parse one client ``ui_response`` control frame; None when malformed."""
     if len(raw) > MAX_UI_FRAME_BYTES:
@@ -959,7 +1069,7 @@ def error_frame(message: str) -> dict:
     return {"type": "error", "message": message}
 
 
-def parse_hello(raw: bytes) -> dict:
+def parse_hello(raw: bytes, *, blobs_out: bool = False) -> dict:
     if len(raw) > MAX_PROMPT_BYTES:
         raise PromptError(ERR_PROMPT_TOO_LARGE, "hello exceeds the size limit")
     try:
@@ -979,11 +1089,40 @@ def parse_hello(raw: bytes) -> dict:
     protocol = payload.get("protocol")
     if type(protocol) is not int or protocol != HELLO_PROTOCOL:
         raise PromptError(ERR_INVALID_PROMPT, "unsupported hello protocol")
+    features = list(HELLO_FEATURES)
+    # `blobs-out` advertised exactly when a healthy sidecar backs it.
+    if blobs_out:
+        features.append(BLOBS_OUT_FEATURE)
     return {
         "type": "hello",
         "protocol": HELLO_PROTOCOL,
-        "features": list(HELLO_FEATURES),
+        "features": features,
     }
+
+
+def parse_hello_client_features(raw: bytes) -> tuple[str, ...]:
+    """Features a protocol-3 client advertises in its hello; unknown ignored."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ()
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    value = payload.get("features")
+    if not isinstance(value, list):
+        return ()
+    # Bound work and ignore non-string/unknown entries; extra fields tolerated.
+    return tuple(
+        entry for entry in value[:64] if isinstance(entry, str) and entry
+    )
 
 
 def _contains_control_characters(value: str) -> bool:
@@ -1325,6 +1464,10 @@ class StreamSession:
         self.tool_frames_sent = 0
         self.bytes_sent = 0
         self.tool_bytes_sent = 0
+        self.file_refs_sent = 0
+        self._file_ref_ids: set = set()
+        # `blobs-out` negotiated mutually at hello time for this stream.
+        self.blobs_out_negotiated = False
         self.started_monotonic = time.monotonic()
         self.before_fail: Optional[
             Callable[[str], Awaitable[Optional[str]]]
@@ -1416,6 +1559,47 @@ class StreamSession:
             return False
         self.tool_frames_sent += 1
         self.tool_bytes_sent += len(encoded)
+        return True
+
+    async def emit_file_ref(
+        self,
+        *,
+        frame_id: str,
+        tool_call_id: str,
+        name: str,
+        mime: str,
+        size: int,
+        ticket: str,
+    ) -> bool:
+        """Write one bounded ``file_ref`` frame before the terminal frame.
+
+        Only sent when `blobs-out` was negotiated; `id` is unique on the
+        stream. The ticket is never logged. Frame bytes do not consume the
+        text byte budget.
+        """
+        if not self._can_write() or not self.blobs_out_negotiated:
+            return False
+        if frame_id in self._file_ref_ids:
+            return False
+        frame = file_ref_frame(
+            frame_id=frame_id,
+            tool_call_id=tool_call_id,
+            name=name,
+            mime=mime,
+            size=size,
+            ticket=ticket,
+        )
+        if frame is None:
+            return False
+        encoded = encode_frame(frame)
+        if len(encoded) > MAX_FILE_REF_BYTES:
+            return False
+        async with self._write_lock:
+            await self._write_locked(frame, encoded=encoded)
+        if self.cancelled or self.terminal:
+            return False
+        self._file_ref_ids.add(frame_id)
+        self.file_refs_sent += 1
         return True
 
     async def emit_tool_wait(
@@ -1606,6 +1790,8 @@ class ChannelServer:
         # Protocol-3 control channel: called with (session, ui_response) for
         # valid correlated client frames; unknown/malformed frames are dropped.
         self.on_ui_response: Optional[Callable[[StreamSession, dict], None]] = None
+        # Called at each hello; True ⇒ advertise `blobs-out` + serve_files.
+        self.blobs_out_probe: Optional[Callable[[], bool]] = None
         self.bind_addr = bind_addr
         self.preset = preset
         self.turn_timeout = turn_timeout
@@ -1634,6 +1820,7 @@ class ChannelServer:
         self._active_streams = 0
         self._node_streams: dict[str, int] = {}
         self._node_prompt_times: dict[str, deque[float]] = {}
+        self._blobs_out_clients: set = set()
         self._handshake_semaphore: Optional[asyncio.Semaphore] = None
         self.rejection_count = 0
         self._last_rejection_log = 0.0
@@ -1927,10 +2114,13 @@ class ChannelServer:
             try:
                 bi_stream = await connection.accept_bi()
             except asyncio.CancelledError:
+                self._blobs_out_clients.discard(remote_id)
                 raise
             except Exception:
+                self._blobs_out_clients.discard(remote_id)
                 return
             if self._endpoint is None:
+                self._blobs_out_clients.discard(remote_id)
                 return
             node_streams = self._node_streams.get(remote_id, 0)
             if (
@@ -1979,6 +2169,15 @@ class ChannelServer:
                 self._node_streams.pop(remote_id, None)
             semaphore.release()
 
+    def _blobs_out_available(self) -> bool:
+        probe = self.blobs_out_probe
+        if probe is None:
+            return False
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+
     def _authorize_stream(self, remote_id: str) -> bool:
         if self.allowlist.check(remote_id):
             return True
@@ -2014,12 +2213,18 @@ class ChannelServer:
             return
         prompt_received_at = asyncio.get_running_loop().time()
         try:
-            hello = parse_hello(raw)
+            blobs_out = self._blobs_out_available()
+            hello = parse_hello(raw, blobs_out=blobs_out)
         except PromptError as exc:
             if exc.code != ERR_INVALID_PROMPT:
                 await self._send_error(send, exc.code)
                 return
         else:
+            # Mutual `blobs-out` negotiation, tracked per authenticated node.
+            if blobs_out and BLOBS_OUT_FEATURE in parse_hello_client_features(raw):
+                self._blobs_out_clients.add(remote_id)
+            else:
+                self._blobs_out_clients.discard(remote_id)
             try:
                 await send.write_all(encode_frame(hello))
                 await send.finish()
@@ -2077,6 +2282,10 @@ class ChannelServer:
             max_response_bytes=self.max_response_bytes,
         )
         session.slash_prompt = prompt.text.lstrip().startswith("/")
+        session.blobs_out_negotiated = (
+            remote_id in self._blobs_out_clients
+            and self._blobs_out_available()
+        )
         self._sessions[chat_id] = session
         try:
             await session.start()

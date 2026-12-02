@@ -285,6 +285,7 @@ def test_documented_environment_variables_exist_in_code():
     source = (
         (README.parent / "transport.py").read_text(encoding="utf-8")
         + (README.parent / "gateway_adapter.py").read_text(encoding="utf-8")
+        + (README.parent / "blobsd.py").read_text(encoding="utf-8")
     )
 
     assert documented
@@ -342,13 +343,18 @@ def test_readme_documents_server_first_rollout_and_text_rollback():
     assert "no data migration" in prose
 
 
-def test_readme_documents_inbound_attachments_without_outbound_delivery():
+def test_readme_documents_inbound_attachments_and_optional_outbound_delivery():
     text = readme_text().lower()
     prose = " ".join(text.split())
 
-    assert "inbound attachments only" in prose
+    assert "inbound attachments" in prose
     assert "users can send images and files for the current turn" in prose
     assert "replies remain streamed plain text" in prose
-    assert "does not deliver assistant files or images" in prose
+    # legacy clause remains for the unconfigured case
+    assert "assistant-to-user file delivery is not supported" in prose
+    # optional outbound path documented
+    assert "serve_files" in prose
+    assert "file_ref" in prose
+    assert "blobs-out" in prose
     assert "no attachments" not in prose
     assert "attachments are not supported" not in prose

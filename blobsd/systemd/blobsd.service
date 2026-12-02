@@ -1,0 +1,32 @@
+# Example systemd unit for the blobsd sidecar. Adjust paths/user.
+# files.key: regular file, owner-only (0600), no symlink; created once.
+# allowlist.json: same path/semantics as the channel allowlist (fail-closed).
+[Unit]
+Description=blobsd read-only iroh-blobs sidecar for hermes-iroh-channel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=blobsd
+Group=blobsd
+ExecStart=/usr/local/bin/blobsd \
+  --root /var/lib/blobsd/files \
+  --key /var/lib/blobsd/files.key \
+  --socket /run/blobsd/blobsd.sock \
+  --store /var/lib/blobsd/store \
+  --allowlist /var/lib/blobsd/allowlist.json
+# HERMES_IROH_ALLOWLIST env is unioned with allowlist.json.
+# Environment=HERMES_IROH_ALLOWLIST=
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=blobsd
+StateDirectory=blobsd
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/blobsd/files
+ReadWritePaths=/var/lib/blobsd /run/blobsd
+
+[Install]
+WantedBy=multi-user.target

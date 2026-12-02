@@ -407,3 +407,106 @@ def register_tools(ctx: Any) -> bool:
         logger.debug("clarify routing skipped: %s", type(exc).__name__)
 
     return True
+
+# ---------------------------------------------------------------------------
+# serve_files: outbound file delivery via the blobsd sidecar (optional)
+# ---------------------------------------------------------------------------
+
+SERVE_FILES_TOOL_NAME = "serve_files"
+SERVE_FILES_MAX_PATHS = 10
+SERVE_FILES_CAPTION_MAX = 2000
+
+_SERVE_FILES_SCHEMA = {
+    "name": SERVE_FILES_TOOL_NAME,
+    "description": (
+        "Offer one or more files to the client for download. Paths are relative "
+        "to the served root; no `..`, no absolute paths, regular files only, "
+        "symlink escapes rejected. 1-10 paths per call; optional caption "
+        "(<=2000 chars). Files are delivered as blob transfers, not inline "
+        "text; use ordinary text or generative UI for directory listings. "
+        "Only available when file serving is configured; results contain no "
+        "file contents."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "paths": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": SERVE_FILES_MAX_PATHS,
+                "items": {"type": "string"},
+            },
+            "caption": {"type": "string", "maxLength": SERVE_FILES_CAPTION_MAX},
+        },
+        "required": ["paths"],
+    },
+}
+
+_serve_files_config: Any = None
+
+
+def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
+    """Register `serve_files` exactly when sidecar is healthy + allowlisted.
+
+    Fail-closed: `files_dir` unset, unreadable root, unreachable sidecar,
+    ALPN mismatch, or non-allowlisted sidecar node id ⇒ not registered.
+    """
+    global _serve_files_config
+
+    register_tool = getattr(ctx, "register_tool", None)
+    if not callable(register_tool):
+        return False
+    if config is None:
+        return False
+
+    try:
+        from . import blobsd as iroh_blobsd
+    except ImportError:
+        import blobsd as iroh_blobsd
+
+    # `files_dir` must be a readable directory.
+    try:
+        root = Path(config.files_dir).expanduser().resolve(strict=True)
+        if not root.is_dir():
+            return False
+    except (OSError, RuntimeError):
+        return False
+
+    # Sidecar reachable at registration time; ping verified.
+    try:
+        info = iroh_blobsd.ping_sync(Path(config.socket_path))
+    except Exception as exc:
+        logger.info("iroh serve_files unavailable: %s", type(exc).__name__)
+        return False
+    if info.get("alpn") != iroh_blobsd.BLOBS_ALPN_EXPECTED:
+        logger.warning("iroh serve_files disabled: sidecar ALPN mismatch")
+        return False
+    node_id = info.get("node_id")
+    allowlist = getattr(service, "allowlist", None)
+    if not (isinstance(node_id, str) and allowlist is not None and allowlist.check(node_id)):
+        logger.warning("iroh serve_files disabled: sidecar node id not allowlisted")
+        return False
+
+    async def _serve_files(args: dict, **kwargs: Any) -> str:
+        return await iroh_blobsd.serve_files(service, args, kwargs, config)
+
+    try:
+        registration = register_tool(
+            name=SERVE_FILES_TOOL_NAME,
+            toolset="iroh",
+            schema=_SERVE_FILES_SCHEMA,
+            handler=_serve_files,
+            is_async=True,
+        )
+    except Exception as exc:
+        logger.debug("iroh serve_files registration skipped: %s", type(exc).__name__)
+        return False
+    if registration is None:
+        return False
+    _serve_files_config = config
+    return True
+
+
+def serve_files_registered() -> bool:
+    return _serve_files_config is not None
+

@@ -1,0 +1,40 @@
+name: blobsd-release
+
+on:
+  push:
+    tags: ["blobsd-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: blobsd-x86_64-linux }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, name: blobsd-aarch64-linux }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: blobsd-x86_64-macos }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: blobsd-aarch64-macos }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: blobsd-x86_64-windows }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build blobsd
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path blobsd/Cargo.toml
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          bin=blobsd; ext=""
+          case "${{ matrix.os }}" in windows-latest) bin=blobsd.exe; ext=.exe;; esac
+          cp "blobsd/target/${{ matrix.target }}/release/$bin" "dist/${{ matrix.name }}$ext"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*

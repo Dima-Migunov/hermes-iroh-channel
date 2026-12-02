@@ -387,6 +387,7 @@ dedicated bidirectional stream, sends one hello line, and finishes its write sid
 ```json
 {"type":"hello","protocol":3}
 ```
+A `blobs-out`-capable client adds `"features":["blobs-out"]`.
 
 An attachment-capable server replies with one line and finishes its response side:
 
@@ -403,6 +404,13 @@ A malformed or unsupported hello receives
 indicates a pre-protocol-3 server; `unauthorized`, `rate_limited`, `timeout`, and
 transport failures must not be treated as capability absence.
 
+When outbound file delivery is configured and the `blobsd` sidecar is reachable,
+healthy, ALPN-matching, and its node id is allowlisted, the server lists an extra
+`blobs-out` feature in `features`. A protocol-3 client that predates this feature
+treats the unknown feature as absent. `file_ref` frames are sent only when the
+client also advertises `blobs-out` in its own hello `features` list (unknown
+client features are ignored); see *Outbound file delivery*.
+
 ### Frame types
 
 Every frame is a JSON object with a `type` field. Receivers ignore unknown fields
@@ -411,12 +419,14 @@ for forward compatibility.
 | Type | Direction | Fields |
 | --- | --- | --- |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3` |
-| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]` |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; `blobs-out` opts in to `file_ref`) |
 | `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
 | `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
 | `tool` | server → client | `type`: `"tool"`, `id`: tool-call id when available, `name`: tool name, `arguments`: JSON object, `truncated`: optional `true` |
 | `delta` | server → client | `type`: `"delta"`, `content`: string chunk of response text |
+| `file_ref` | server → client | `type`: `"file_ref"`, `id` (unique on stream, `[A-Za-z0-9_-]{1,64}`), `tool_call_id`, `name` (display basename, 1-255, no separators), `mime`, `size` (positive int), `ticket` (opaque blobs bearer credential); only sent to `blobs-out` clients, before the terminal frame; no absolute paths; ticket never logged |
 | `done` | server → client | `type`: `"done"`, `metadata`: optional object |
 | `error` | server → client | `type`: `"error"`, `message`: stable error value |
 
@@ -1015,15 +1025,46 @@ does not edit. When the variable still contains the id, the response is
 `still authorized: <normalized-id> (HERMES_IROH_ALLOWLIST)` instead of a
 revocation confirmation.
 
+### Outbound file delivery
+
+When `files_dir` is set and the `blobsd` sidecar is running and healthy, the
+model-facing `serve_files` tool is registered (`provides_tools`) and `blobs-out`
+is advertised. The model calls `serve_files` with `paths` (1-10, relative to the
+served root, no `..`, no absolute paths, regular files only, symlink escapes
+rejected; archive directories first) and an optional `caption` (<=2000 chars).
+The tool returns one entry per file (`name`, `mime`, `size`,
+`offered_for_download`); it never returns tickets, file contents, or absolute
+paths. Per call: max 10 files; max file size 256 GiB
+(`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`). If no connected client on the
+session negotiated `blobs-out`, the tool returns an error and no `file_ref` is
+sent. For each file the adapter emits a `file_ref` frame between the tool
+announcement and the terminal frame. Clients fetch bytes from the sidecar over
+iroh-blobs using the opaque `ticket`; per-node concurrency is capped at 2 on
+the client; completed downloads are hash-verified; tickets are bearer
+credentials treated as secrets (never logged, never in tool args/results).
+
+```json
+{"type":"file_ref","id":"f1","tool_call_id":"call_1","name":"backup.tar","mime":"application/x-tar","size":3,"ticket":"OPAQUE-BLOBS-TICKET"}
+```
+
+Config keys (platform `gateway.platforms.iroh.*`, or env
+`HERMES_IROH_FILES_DIR` / `HERMES_IROH_BLOBSD_SOCKET`):
+`files_dir` (required for serving; read-only root), `blobsd_socket`
+(default `~/.hermes/plugins/iroh-channel/blobsd.sock`). See `blobsd/` for the
+sidecar crate, key (`files.key`, same rules as `node.key`), allowlist, and
+packaging. Older apps ignore `file_ref`; older plugins simply lack the tool.
+
 ## Delivery behavior and limitations
 
 - **Streaming.** Assistant text is forwarded as the gateway produces it, as
   append-only deltas. A non-streamed reply arrives as a single delta followed by
   `done`.
-- **Inbound attachments only.** Users can send images and files for the current
-  turn, and Hermes stages them for that turn. Replies remain streamed plain text.
-  The plugin does not deliver assistant files or images to the user, and its
-  platform hint says not to claim otherwise.
+- **Inbound attachments.** Users can send images and files for the current turn,
+  and Hermes stages them for that turn. Replies remain streamed plain text.
+- **Outbound files (optional).** When `files_dir` + the `blobsd` sidecar are
+  configured, `serve_files` + `blobs-out` deliver agent files to capable clients
+  via `file_ref` (see *Outbound file delivery*); otherwise the platform hint
+  says assistant-to-user file delivery is not supported.
 - **No typing indicators.** `send_typing` is a no-op.
 - **No editing or deletion.** `delete_message` returns `False`; edits are
   interpreted as stream progress, not as message mutations.

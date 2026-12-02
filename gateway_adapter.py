@@ -46,28 +46,47 @@ logger = logging.getLogger(__name__)
 
 PLATFORM_NAME = "iroh"
 PLATFORM_LABEL = "Iroh"
-PLATFORM_HINT = (
+BASE_PLATFORM_HINT = (
     "You are chatting over an Iroh peer-to-peer channel. The user can send images "
     "and files for the current turn; attachments are available to you. Replies are "
-    "streamed incrementally as plain text. Markdown is rendered literally. "
-    "Assistant-to-user file delivery is not supported: never claim to send files or "
-    "images."
+    "streamed incrementally as plain text. Markdown is rendered literally."
+)
+# Legacy clause: present ONLY when `serve_files` is not registered.
+FILE_DELIVERY_UNSUPPORTED = (
+    "Assistant-to-user file delivery is not supported: never claim to send files "
+    "or images."
+)
+SERVE_FILES_GUIDANCE = (
+    "Assistant-to-user file delivery IS supported via the `serve_files` tool when "
+    "it is registered: call `serve_files` with `paths` (1-10 files per call, "
+    "relative to the served root, no `..`, no absolute paths, regular files "
+    "only, symlink escapes rejected; archive a directory yourself first) and an "
+    "optional `caption` (<=2000 chars). Each file is offered to the client for "
+    "download; results contain no file contents or tickets. Per-call cap is 10 "
+    "files; max served file size is 256 GiB; only clients that negotiated "
+    "`blobs-out` receive file references. Use ordinary text or generative UI "
+    "for directory listings rather than an implicit file send."
 )
 SEGMENT_SEPARATOR = "\n\n"
+PLATFORM_HINT = BASE_PLATFORM_HINT + SEGMENT_SEPARATOR + FILE_DELIVERY_UNSUPPORTED
 IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
-def _platform_hint(ui_available: bool) -> str:
+def _platform_hint(ui_available: bool, serve_files_available: bool = False) -> str:
+    if serve_files_available:
+        hint = BASE_PLATFORM_HINT + SEGMENT_SEPARATOR + SERVE_FILES_GUIDANCE
+    else:
+        hint = PLATFORM_HINT
     if not ui_available:
-        return PLATFORM_HINT
+        return hint
     try:
         from . import tools as iroh_tools
     except ImportError:
         import tools as iroh_tools
     guidance = iroh_tools.ui_guidance()
     if not guidance:
-        return PLATFORM_HINT
-    return PLATFORM_HINT + SEGMENT_SEPARATOR + guidance
+        return hint
+    return hint + SEGMENT_SEPARATOR + guidance
 
 METADATA_SCHEMA = 1
 METADATA_STRING_MAX = 256
@@ -116,6 +135,7 @@ _TOOL_SECRET_KEY_PARTS = (
     "access_key",
     "client_secret",
     "session_key",
+    "ticket",
 )
 
 # Payload-shaped keys are not needed for a tooltip and may contain whole files
@@ -149,6 +169,7 @@ _TOOL_OMIT_KEYS = frozenset(
         "file",
         "files",
         "attachments",
+        "ticket",
     }
 )
 
@@ -379,6 +400,7 @@ class ChannelService:
         self._ui_sessions: dict[str, transport.StreamSession] = {}
         self._pending_ui: dict[tuple, PendingUICall] = {}
         self._pending_ui_lock = threading.Lock()
+        self.blobsd_config: Any = None
 
     @classmethod
     def get(cls) -> "ChannelService":
@@ -898,6 +920,7 @@ class ChannelService:
                 max_response_bytes=limits.max_response_bytes,
             )
             server.on_ui_response = self.resolve_ui_response
+            server.blobs_out_probe = self.blobs_out_available
             await server.start()
             self.server = server
             return server
@@ -925,6 +948,24 @@ class ChannelService:
 
     def node_id(self) -> str:
         return self.key_store.node_id()
+
+    def blobs_out_available(self) -> bool:
+        """Sidecar configured, reachable, ALPN-matching, allowlisted node id."""
+        cfg = self.blobsd_config
+        if cfg is None:
+            return False
+        try:
+            from . import blobsd as iroh_blobsd
+        except ImportError:
+            import blobsd as iroh_blobsd
+        try:
+            info = iroh_blobsd.ping_sync(Path(cfg.socket_path))
+        except Exception:
+            return False
+        if info.get("alpn") != iroh_blobsd.BLOBS_ALPN_EXPECTED:
+            return False
+        node_id = info.get("node_id")
+        return isinstance(node_id, str) and self.allowlist.check(node_id)
 
     def ticket(self) -> Optional[str]:
         if self.server is None:
@@ -2340,6 +2381,31 @@ def build_prompt_handler(
     return _on_prompt
 
 
+def _read_ctx_value(ctx: Any, name: str) -> Optional[str]:
+    """Best-effort read of a plugin/platform config value; None if absent."""
+    for source in (
+        ctx,
+        getattr(ctx, "config", None),
+        getattr(ctx, "plugin_config", None),
+    ):
+        if source is None:
+            continue
+        try:
+            if isinstance(source, Mapping):
+                value = source.get(name)
+            else:
+                value = getattr(source, name, None)
+        except Exception:
+            value = None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(source, Mapping) and isinstance(source.get("config"), Mapping):
+            nested = source["config"].get(name)
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+    return None
+
+
 def _platform_entry_fields() -> set[str]:
     try:
         from gateway.platform_registry import PlatformEntry
@@ -2524,6 +2590,24 @@ def register(ctx: Any) -> None:
     iroh_tools.configure(service)
     ui_available = iroh_tools.register_tools(ctx)
 
+    # Outbound file delivery (optional, fail-closed): `serve_files` + `blobs-out`.
+    try:
+        from . import blobsd as iroh_blobsd
+    except ImportError:
+        import blobsd as iroh_blobsd
+    blobsd_config = iroh_blobsd.resolve_config(
+        os.environ,
+        transport.default_state_dir(),
+        files_dir=_read_ctx_value(ctx, "files_dir"),
+        blobsd_socket=_read_ctx_value(ctx, "blobsd_socket"),
+    )
+    service.blobsd_config = blobsd_config
+    serve_files_available = (
+        iroh_tools.register_serve_files(ctx, service, blobsd_config)
+        if blobsd_config is not None
+        else False
+    )
+
     def _remember_tool_call(**kwargs: Any) -> None:
         """Observer-only ``pre_tool_call`` hook: keep full args for a later line."""
         try:
@@ -2568,7 +2652,7 @@ def register(ctx: Any) -> None:
         "adapter_factory": _adapter_factory,
         "check_fn": _check_requirements,
         "validate_config": _validate_config,
-        "platform_hint": _platform_hint(ui_available),
+        "platform_hint": _platform_hint(ui_available, serve_files_available),
         "max_message_length": 0,
         "emoji": "\U0001f517",
         "install_hint": (

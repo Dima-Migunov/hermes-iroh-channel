@@ -6,6 +6,8 @@ provides_tools:
   - prompt_user
   - render_spec
   - clarify
+  # outbound file delivery; registered only when files_dir + healthy blobsd sidecar
+  - serve_files
 provides_hooks:
   - pre_tool_call
 version: 3.0.2
@@ -56,3 +58,21 @@ optional_env:
     description: "Response content bytes forwarded per turn before response_too_large"
     prompt: Maximum response bytes per turn (default 4194304)
     password: false
+
+# --- Outbound file delivery (serve_files / `blobs-out`) -----------------------
+# `serve_files` is registered ONLY when `files_dir` is set AND the blobsd
+# sidecar (`blobsd/` Rust crate) is reachable, ALPN-matching, and its node id
+# (files.key) is allowlisted; `blobs-out` is advertised only then (fail-closed).
+#
+# config keys (platform config `gateway.platforms.iroh.*`, or env below):
+#   files_dir       served read-only root directory (REQUIRED for serving)
+#   blobsd_socket   loopback control socket path
+#                   (default ~/.hermes/plugins/iroh-channel/blobsd.sock)
+# caps:
+#   serve_files_max_paths: 10 files per call (hard)
+#   serve_files_caption_max: 2000 chars (hard)
+#   serve_files_max_file_bytes: 268435456000 (256 GiB default)
+#   serve_files_max_concurrent_per_node: 2 (enforced app-side)
+#   serve_files_max_concurrent_downloads_per_client: 2
+files_dir: null
+blobsd_socket: null
