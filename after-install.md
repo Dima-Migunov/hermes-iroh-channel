@@ -174,14 +174,14 @@ generated contract artifacts — the platform still registers but interactive
 blocks are unavailable. Its hint omits the UI tools, so chat falls back to
 plain text.
 
-When `prompt_user` is available, the plugin also tries to shadow Hermes'
-built-in `clarify` so `clarify` calls render as interactive `prompt_user` UI and
-are answered in the same turn (`clarify` → `prompt_user`). Hermes requires
-operator opt-in for plugin tool override: set
-`plugins.entries.iroh-channel.allow_tool_override: true` (or grant the
-`tools.override` capability) in `config.yaml`. If Hermes rejects the shadow, the
-built-in `clarify` remains and `prompt_user` is unaffected; the model is still
-guided to use `prompt_user`.
+When `prompt_user` is available, Hermes' built-in `clarify` calls are rendered
+as the same interactive `prompt_user` UI and answered in the same turn. The
+channel implements Hermes' native `send_clarify` card: question text, choices,
+multi-select, free text ("Other"), Skip, and Cancel travel through
+`prompt_user` frames, and the selected answer resolves the clarify result. The
+built-in `clarify` tool is not shadowed and no `tools.override` opt-in is
+needed. If no active Iroh stream can render the card, the gateway falls back to
+its ordinary text clarify prompt.
 
 ### Keep the node identity across reinstalls
 

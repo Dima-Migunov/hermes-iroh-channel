@@ -687,22 +687,14 @@ toolset:
   feedback so the model can repair an invalid spec in the same turn.
 
 When `prompt_user` UI is available, a model call to Hermes' built-in `clarify`
-is routed to the same interactive `prompt_user` contract: `clarify.questions[]`
-is translated (order, explicit choices, recommended-first default, `multi_select`,
-`skip`, and free-text escapes preserved), no duplicate prose or ordinary
-`clarify` tool line is emitted, the turn waits in-step for one correlated
-`answer`, and the answer (or `prompt_user`'s failure result for
-cancel/timeout/disconnect/no-stream/undeliverable, plus `invalid_arguments` for
-malformed `clarify`) is returned as the `clarify` tool result. `clarify` shadows
-the built-in only when Hermes permits plugin tool override; otherwise the
-built-in `clarify` remains. `clarify` is not interactive on this channel; the
-model is guided to use `prompt_user`.
-
-**Operator opt-in for `clarify` routing:** shadowing Hermes' built-in `clarify`
-requires `plugins.entries.iroh-channel.allow_tool_override: true` (or the
-`tools.override` capability grant) in `config.yaml`. Without it Hermes rejects
-the shadow registration, which is ignored and `prompt_user` is unaffected. No
-Hermes-core change is needed.
+is rendered as the same interactive `prompt_user` UI and answered in the same
+turn. The channel implements Hermes' native `send_clarify` card: each question
+is shown with its choices (recommended-first default), `multi_select`, an
+"Other" free-text field, Skip, and Cancel; one correlated `answer` resolves the
+clarify result. The built-in `clarify` tool is not shadowed, so no
+`tools.override` grant or `allow_tool_override` opt-in is required. If no active
+Iroh stream can render the card, the gateway falls back to its ordinary text
+clarify prompt. No Hermes-core change is needed.
 
 The client answers a pending call on the same stream after the complete prompt
 request:

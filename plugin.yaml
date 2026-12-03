@@ -5,7 +5,6 @@ provides_tools:
   - present
   - prompt_user
   - render_spec
-  - clarify
   # outbound file delivery; registered only when files_dir + healthy blobsd sidecar
   - serve_files
 provides_hooks:
