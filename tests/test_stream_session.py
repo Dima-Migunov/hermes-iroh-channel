@@ -55,6 +55,18 @@ async def test_start_then_done():
     assert session.terminal is True
 
 
+async def test_close_quietly_finishes_without_a_terminal_frame():
+    session, send = make_session()
+    await session.start()
+    session.cancel()
+
+    await session.close_quietly()
+
+    assert send.frames() == [{"type": "start", "session_id": "default"}]
+    assert send.closed is True
+    assert session.finished.is_set()
+
+
 async def test_empty_response_sends_start_then_done():
     session, send = make_session()
 

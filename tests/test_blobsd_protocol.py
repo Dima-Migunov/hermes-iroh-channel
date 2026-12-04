@@ -136,6 +136,39 @@ class _Send:
         pass
 
 
+class _CancelDuringWrite(_Send):
+    """Simulates the session ending immediately after the frame is written."""
+
+    def __init__(self):
+        super().__init__()
+        self.session = None
+        self.armed = False
+
+    async def write_all(self, data: bytes):
+        await super().write_all(data)
+        if self.armed and self.session is not None:
+            self.session.cancel()
+
+
+@pytest.mark.asyncio
+async def test_emit_file_ref_succeeds_once_the_frame_is_written():
+    send = _CancelDuringWrite()
+    sess = transport.StreamSession(send, node_id="n", session_id="s", chat_id="c")
+    send.session = sess
+    sess.blobs_out_negotiated = True
+    await sess.start()
+    await sess.emit_tool("t", "serve_files", {})
+
+    send.armed = True
+    assert await sess.emit_file_ref(frame_id="a", tool_call_id="t", name="n", mime="m", size=1, ticket="x") is True
+
+    # The frame landed before the cancel; the client can still download it.
+    assert [json.loads(line)["type"] for line in send.lines][-1] == "file_ref"
+    assert sess.cancelled is True
+    # A later emission has no live stream.
+    assert await sess.emit_file_ref(frame_id="b", tool_call_id="t", name="n", mime="m", size=1, ticket="x") is False
+
+
 @pytest.mark.asyncio
 async def test_emit_file_ref_ordering_gating_uniqueness():
     send = _Send()

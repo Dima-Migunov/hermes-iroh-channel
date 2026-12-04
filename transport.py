@@ -1595,9 +1595,11 @@ class StreamSession:
         if len(encoded) > MAX_FILE_REF_BYTES:
             return False
         async with self._write_lock:
-            await self._write_locked(frame, encoded=encoded)
-        if self.cancelled or self.terminal:
+            written = await self._write_locked(frame, encoded=encoded)
+        if not written:
             return False
+        # The frame is on the wire; a concurrent cancel or finish after the
+        # write does not make the offer undelivered.
         self._file_ref_ids.add(frame_id)
         self.file_refs_sent += 1
         return True
@@ -1697,15 +1699,25 @@ class StreamSession:
         self.cancelled = True
         self.finished.set()
 
+    async def close_quietly(self) -> None:
+        """FIN the send side so an abandoned client stream sees EOF at once.
+
+        A cancelled session writes no terminal frame. Without this FIN the
+        client keeps waiting for a frame that will never come until its own
+        idle timeout, which can be minutes.
+        """
+        await self._close_send()
+        self.finished.set()
+
     async def _write(
         self,
         frame: dict,
         *,
         terminal: bool = False,
         encoded: Optional[bytes] = None,
-    ) -> None:
+    ) -> bool:
         async with self._write_lock:
-            await self._write_locked(frame, terminal=terminal, encoded=encoded)
+            return await self._write_locked(frame, terminal=terminal, encoded=encoded)
 
     async def _write_locked(
         self,
@@ -1713,11 +1725,11 @@ class StreamSession:
         *,
         terminal: bool = False,
         encoded: Optional[bytes] = None,
-    ) -> None:
+    ) -> bool:
         if self.cancelled:
-            return
+            return False
         if self.terminal and not terminal:
-            return
+            return False
         try:
             await self._send.write_all(
                 encode_frame(frame) if encoded is None else encoded
@@ -1732,6 +1744,8 @@ class StreamSession:
             logger.debug("iroh stream write failed: %s", type(exc).__name__)
             self.cancelled = True
             self.finished.set()
+            return False
+        return True
 
     async def _close_send(self) -> None:
         try:
@@ -2325,6 +2339,12 @@ class ChannelServer:
                 self._sessions.pop(chat_id, None)
             if not session.terminal:
                 session.cancel()
+                # No terminal frame was written: FIN the send side so the
+                # client fails fast instead of waiting for its idle timeout.
+                logger.info(
+                    "iroh stream ended before a terminal frame; closing send side"
+                )
+                await session.close_quietly()
             if self.on_session_end is not None:
                 try:
                     self.on_session_end(session)
