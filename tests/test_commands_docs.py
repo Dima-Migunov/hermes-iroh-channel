@@ -73,6 +73,7 @@ async def test_info_output_labels_match_readme(tmp_path):
         "alpn",
         "relay",
         "allowlist entries",
+        "files",
         "state dir",
     ]
     for label in labels:

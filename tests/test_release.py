@@ -26,6 +26,28 @@ def test_metadata_versions_match():
     assert release.SEMVER.match(version)
 
 
+def test_blobsd_release_workflow_attaches_sidecar_assets_to_plugin_release():
+    workflow = (ROOT / ".github" / "workflows" / "blobsd-release.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "release:" in workflow
+    assert "types: [published]" in workflow
+    assert "blobsd-v*" not in workflow
+    assert "ubuntu-22.04" in workflow
+    for asset in (
+        "blobsd-linux-x86_64",
+        "blobsd-linux-aarch64",
+        "blobsd-macos-x86_64",
+        "blobsd-macos-arm64",
+    ):
+        assert asset in workflow
+    assert "sha256sum blobsd-* > SHA256SUMS.txt" in workflow
+    assert "gh release upload" in workflow
+    assert "--repo" in workflow
+    assert "SHA256SUMS.txt" in workflow
+
+
 def test_release_guidance_requires_a_paired_protocol3_release():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 

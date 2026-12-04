@@ -223,28 +223,48 @@ instead of silently changing the identity.
 
 ### Optional: outbound file delivery (`serve_files` + `blobs-out`)
 
-Disabled by default and fail-closed. To enable:
+Disabled by default and fail-closed. The normal setup is one setting:
 
-1. Build/install the `blobsd` sidecar binary (`blobsd/` crate; release binaries
-   per platform; `blobsd --help`). See `blobsd/README.md` and
-   `blobsd/systemd/blobsd.service`.
-2. Run `blobsd --root <served read-only dir> --key <state>/files.key
-   --socket <state>/blobsd.sock --allowlist <state>/allowlist.json`
-   (+ `HERMES_IROH_ALLOWLIST` env union). `files.key` is created once,
-   owner-only `0600`, no symlink; **allowlist its node id** as well as each
-   client's. Socket is loopback-only.
-3. Set `files_dir` (served root) and `blobsd_socket` (default
-   `~/.hermes/plugins/iroh-channel/blobsd.sock`; env `HERMES_IROH_FILES_DIR`,
-   `HERMES_IROH_BLOBSD_SOCKET`). Caps: 10 paths/call, caption ≤2000,
-   max file 256 GiB (`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`), 2 concurrent
-   downloads/node (client-enforced).
-4. Restart the gateway. `serve_files` is registered and `blobs-out` advertised
-   only when `files_dir` is readable, the sidecar is reachable, its ALPN
-   matches, and its node id is allowlisted; otherwise text-only chat still
-   works and the legacy "file delivery is not supported" guidance remains.
+1. Set `files_dir` to a readable read-only root (platform
+   `gateway.platforms.iroh.files_dir`, or env `HERMES_IROH_FILES_DIR`).
+   Optionally set `blobsd_socket` (default
+   `~/.hermes/plugins/iroh-channel/blobsd.sock`; env
+   `HERMES_IROH_BLOBSD_SOCKET`).
+2. Restart the gateway. On Linux/macOS the plugin downloads the matching
+   `blobsd` binary from its own `v<plugin version>` release, verifies
+   `SHA256SUMS.txt`, installs it owner-only under the plugin state directory,
+   starts it, and pins its node id. No manual sidecar, key, or allowlist entry
+   for the sidecar is needed. `serve_files` is registered as soon as the root
+   is readable; calls return a retryable error while the sidecar downloads or
+   starts. `blobs-out` is advertised only when it is ready.
+
+Caps: 10 paths/call, caption ≤2000, max file 256 GiB
+(`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`), 2 concurrent downloads/node
+(client-enforced). `/iroh_info` shows one `files:` line (`disabled`,
+`starting`, `ready (managed|external, version, alpn)`, or
+`unavailable (reason)`) without roots, socket paths, or tickets.
+
+**Air-gapped hosts.** Set `HERMES_IROH_BLOBSD_BIN=/path/to/blobsd`; the local
+executable is still installed/started/supervised by the plugin. A compatible
+mirror can set `HERMES_IROH_BLOBSD_RELEASE_BASE` instead.
+
+**External hardened mode.** Run `blobsd` yourself (see
+`blobsd/README.md` and `blobsd/systemd/blobsd.service`) with `--root`,
+`--key`, `--socket`, `--store`, and `--allowlist`; allowlist its node id in
+the channel allowlist, then point `blobsd_socket` at it. The plugin detects
+and uses it as-is: it never downloads, starts, stops, or replaces an external
+sidecar.
 
 | Issue | Solution |
 |-------|----------|
-| `serve_files` not registered | `files_dir` unset/unreadable, `blobsd` not reachable at `blobsd_socket`, ALPN mismatch, or sidecar node id not allowlisted |
-| `blobs-out` not advertised | Sidecar unhealthy at handshake time; check `blobsd` logs, key perms, allowlist |
+| `serve_files` not registered | `files_dir` unset/unreadable or the server platform is Windows/unsupported |
+| `files: starting` for minutes | First managed install is downloading; a 404/network failure retries five times quickly, then every five minutes. Check the gateway log for state, not paths |
+| `files: unavailable (checksum failed)` | The release asset did not match `SHA256SUMS.txt`; nothing was executed. Retry after the release finishes uploading |
+| `files: unavailable (control socket occupied)` | An unresponsive process the plugin did not start owns `blobsd_socket`; stop it or choose another socket |
+| `blobs-out` not advertised | Sidecar not ready at handshake time; check `files:` and the private `blobsd.log` |
 | Model can't find a file | Use a path relative to `files_dir`, no `..`, no absolute paths; archive directories first; it must be a regular file, symlink escapes rejected |
+
+**Platforms.** Linux assets are gnu builds from ubuntu-22.04 (glibc ≥ 2.35);
+macOS assets are unsigned. Windows servers fail closed. Updating the plugin
+replaces the managed binary on the next gateway start; the child stops with
+the gateway and leaves no system service behind.

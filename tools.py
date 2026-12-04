@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -237,10 +238,11 @@ _serve_files_config: Any = None
 
 
 def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
-    """Register `serve_files` exactly when sidecar is healthy + allowlisted.
+    """Register `serve_files` when a served root is readable and supported.
 
-    Fail-closed: `files_dir` unset, unreadable root, unreachable sidecar,
-    ALPN mismatch, or non-allowlisted sidecar node id ⇒ not registered.
+    Fail-closed: `files_dir` unset, unreadable root, or an unsupported server
+    platform means no tool. The sidecar may still be starting; the handler
+    returns a generic retryable error until it is ready.
     """
     global _serve_files_config
 
@@ -252,30 +254,20 @@ def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
 
     try:
         from . import blobsd as iroh_blobsd
+        from . import blobsd_manager
     except ImportError:
         import blobsd as iroh_blobsd
+        import blobsd_manager
+
+    if not blobsd_manager.platform_supported():
+        return False
 
     # `files_dir` must be a readable directory.
     try:
         root = Path(config.files_dir).expanduser().resolve(strict=True)
-        if not root.is_dir():
+        if not root.is_dir() or not os.access(root, os.R_OK | os.X_OK):
             return False
     except (OSError, RuntimeError):
-        return False
-
-    # Sidecar reachable at registration time; ping verified.
-    try:
-        info = iroh_blobsd.ping_sync(Path(config.socket_path))
-    except Exception as exc:
-        logger.info("iroh serve_files unavailable: %s", type(exc).__name__)
-        return False
-    if info.get("alpn") != iroh_blobsd.BLOBS_ALPN_EXPECTED:
-        logger.warning("iroh serve_files disabled: sidecar ALPN mismatch")
-        return False
-    node_id = info.get("node_id")
-    allowlist = getattr(service, "allowlist", None)
-    if not (isinstance(node_id, str) and allowlist is not None and allowlist.check(node_id)):
-        logger.warning("iroh serve_files disabled: sidecar node id not allowlisted")
         return False
 
     async def _serve_files(args: dict, **kwargs: Any) -> str:

@@ -403,6 +403,7 @@ class ChannelService:
         self._pending_ui: dict[tuple, PendingUICall] = {}
         self._pending_ui_lock = threading.Lock()
         self.blobsd_config: Any = None
+        self.blobsd_manager: Any = None
 
     @classmethod
     def get(cls) -> "ChannelService":
@@ -960,6 +961,8 @@ class ChannelService:
             server.blobs_out_probe = self.blobs_out_available
             await server.start()
             self.server = server
+            if self.blobsd_manager is not None:
+                await self.blobsd_manager.start()
             return server
 
     async def stop(self) -> None:
@@ -967,6 +970,8 @@ class ChannelService:
             self._lifecycle_lock = asyncio.Lock()
         async with self._lifecycle_lock:
             self.cancel_all_ui_calls()
+            if self.blobsd_manager is not None:
+                await self.blobsd_manager.stop()
             server, self.server = self.server, None
             if server is not None:
                 await server.stop()
@@ -987,22 +992,19 @@ class ChannelService:
         return self.key_store.node_id()
 
     def blobs_out_available(self) -> bool:
-        """Sidecar configured, reachable, ALPN-matching, allowlisted node id."""
-        cfg = self.blobsd_config
-        if cfg is None:
-            return False
-        try:
-            from . import blobsd as iroh_blobsd
-        except ImportError:
-            import blobsd as iroh_blobsd
-        try:
-            info = iroh_blobsd.ping_sync(Path(cfg.socket_path))
-        except Exception:
-            return False
-        if info.get("alpn") != iroh_blobsd.BLOBS_ALPN_EXPECTED:
-            return False
-        node_id = info.get("node_id")
-        return isinstance(node_id, str) and self.allowlist.check(node_id)
+        """True only while the configured sidecar is ready."""
+        manager = self.blobsd_manager
+        if manager is not None:
+            return manager.is_ready()
+        return False
+
+    def files_status(self) -> str:
+        if self.blobsd_config is None:
+            return "disabled"
+        manager = self.blobsd_manager
+        if manager is None:
+            return "unavailable (unsupported platform)"
+        return manager.describe()
 
     def ticket(self) -> Optional[str]:
         if self.server is None:
@@ -1056,6 +1058,7 @@ def format_info(service: ChannelService) -> str:
             relay_text = "invalid configuration"
     lines.append(f"relay: {relay_text}")
     lines.append(f"allowlist entries: {len(service.allowlist.entries())}")
+    lines.append(f"files: {service.files_status()}")
     lines.append(f"state dir: {transport.default_state_dir()}")
     if not running:
         hint = _endpoint_hint(node_id_missing=node_id is None)
@@ -2807,6 +2810,20 @@ def register(ctx: Any) -> None:
         blobsd_socket=_read_ctx_value(ctx, "blobsd_socket"),
     )
     service.blobsd_config = blobsd_config
+    if blobsd_config is not None:
+        try:
+            from . import blobsd_manager
+        except ImportError:
+            import blobsd_manager
+        service.blobsd_manager = blobsd_manager.BlobsdManager(
+            blobsd_config,
+            state_dir=transport.default_state_dir(),
+            allowlist=service.allowlist,
+            allowlist_path=getattr(
+                service.allowlist, "path", transport.default_allowlist_path()
+            ),
+            plugin_yaml=Path(__file__).with_name("plugin.yaml"),
+        )
     serve_files_available = (
         iroh_tools.register_serve_files(ctx, service, blobsd_config)
         if blobsd_config is not None

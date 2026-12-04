@@ -278,6 +278,78 @@ async def test_serve_files_non_allowlisted_sidecar_refused(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_serve_files_retryable_while_sidecar_starting(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "f").write_text("x", encoding="utf-8")
+    session = FakeSession(negotiated=True)
+    service = FakeService(session)
+    service.blobsd_manager = FakeManager(ready=False)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=tmp_path / "missing.sock")
+
+    out = json.loads(
+        await blobsd.serve_files(service, {"paths": ["f"]}, {"session_id": "s"}, cfg)
+    )
+
+    assert out["ok"] is False
+    assert "starting" in out["error"]
+    assert session.emitted == []
+
+
+@pytest.mark.asyncio
+async def test_serve_files_uses_managed_trust_not_channel_allowlist(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "f").write_text("x", encoding="utf-8")
+    socket_path = tmp_path / "s.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session, allowed=False)
+    service.blobsd_manager = FakeManager(ready=True, trusted=True)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+
+    async with FakeSidecar(socket_path, root):
+        out = json.loads(
+            await blobsd.serve_files(service, {"paths": ["f"]}, {"session_id": "s"}, cfg)
+        )
+
+    assert out["ok"] is True
+    assert len(session.emitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_serve_files_rejects_untrusted_managed_sidecar(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "f").write_text("x", encoding="utf-8")
+    socket_path = tmp_path / "s.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session, allowed=True)
+    service.blobsd_manager = FakeManager(ready=True, trusted=False)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+
+    async with FakeSidecar(socket_path, root) as sidecar:
+        out = json.loads(
+            await blobsd.serve_files(service, {"paths": ["f"]}, {"session_id": "s"}, cfg)
+        )
+
+    assert out["ok"] is False
+    assert session.emitted == []
+    assert sidecar.tickets_issued == []
+
+
+class FakeManager:
+    def __init__(self, ready=True, trusted=True):
+        self.ready = ready
+        self.trusted = trusted
+
+    def is_ready(self):
+        return self.ready
+
+    def trusts_node(self, node_id):
+        return self.trusted
+
+
+@pytest.mark.asyncio
 async def test_control_length_prefixed_protocol(tmp_path):
     socket_path = tmp_path / "s.sock"
     root = tmp_path
@@ -307,9 +379,44 @@ def test_register_serve_files_fail_closed(tmp_path):
     # missing root → not registered
     cfg = blobsd.BlobsdConfig(files_dir=tmp_path / "nope", socket_path=tmp_path / "s.sock")
     assert tools.register_serve_files(ctx, service, cfg) is False
-    # root ok but sidecar unreachable → not registered
+    assert ctx.registrations == []
+
+
+def test_register_serve_files_when_root_readable_while_sidecar_starts(tmp_path):
+    import tools
     root = tmp_path / "root"; root.mkdir()
+    ctx = FakeCtx()
+    service = FakeService(FakeSession())
     cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=tmp_path / "missing.sock")
+    assert tools.register_serve_files(ctx, service, cfg) is True
+    assert len(ctx.registrations) == 1
+    assert ctx.registrations[0]["name"] == "serve_files"
+
+
+def test_register_serve_files_refused_on_unreadable_root(tmp_path):
+    import tools
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read mode-000 directories")
+    root = tmp_path / "root"; root.mkdir()
+    root.chmod(0o000)
+    ctx = FakeCtx()
+    service = FakeService(FakeSession())
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=tmp_path / "s.sock")
+    try:
+        assert tools.register_serve_files(ctx, service, cfg) is False
+    finally:
+        root.chmod(0o700)
+    assert ctx.registrations == []
+
+
+def test_register_serve_files_refused_on_unsupported_platform(tmp_path, monkeypatch):
+    import tools
+    import blobsd_manager
+    root = tmp_path / "root"; root.mkdir()
+    ctx = FakeCtx()
+    service = FakeService(FakeSession())
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=tmp_path / "s.sock")
+    monkeypatch.setattr(blobsd_manager, "platform_supported", lambda: False)
     assert tools.register_serve_files(ctx, service, cfg) is False
     assert ctx.registrations == []
 
@@ -347,8 +454,8 @@ async def test_register_serve_files_sidecar_node_not_allowlisted(tmp_path):
     cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
     async with FakeSidecar(socket_path, root):
         ok = await asyncio.to_thread(tools.register_serve_files, ctx, service, cfg)
-    assert ok is False
-    assert ctx.registrations == []
+    assert ok is True
+    assert len(ctx.registrations) == 1
 
 
 def test_platform_hint_both_ways():

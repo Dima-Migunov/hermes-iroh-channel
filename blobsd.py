@@ -325,18 +325,25 @@ async def serve_files(service: Any, args: Any, kwargs: dict, config: BlobsdConfi
     tool_call_id = kwargs.get("tool_call_id")
     tool_call_id = tool_call_id if isinstance(tool_call_id, str) else ""
 
+    manager = getattr(service, "blobsd_manager", None)
+    if manager is not None and not manager.is_ready():
+        return _failure("file serving is starting; try again")
+
     try:
         ping_info = await ping(config.socket_path)
     except BlobsdError:
         return _failure("file serving unavailable")
 
     node_id = ping_info.get("node_id")
-    allowlist = getattr(service, "allowlist", None)
-    allowlisted = (
-        isinstance(node_id, str)
-        and allowlist is not None
-        and allowlist.check(node_id)
-    )
+    if manager is not None:
+        allowlisted = manager.trusts_node(node_id)
+    else:
+        allowlist = getattr(service, "allowlist", None)
+        allowlisted = (
+            isinstance(node_id, str)
+            and allowlist is not None
+            and allowlist.check(node_id)
+        )
     if not allowlisted:
         return _failure("file serving unavailable")
     if ping_info.get("alpn") != BLOBS_ALPN_EXPECTED:

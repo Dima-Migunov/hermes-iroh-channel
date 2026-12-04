@@ -5,13 +5,14 @@ provides_tools:
   - present
   - prompt_user
   - render_spec
-  # outbound file delivery; registered only when files_dir + healthy blobsd sidecar
+  # outbound file delivery; registered when files_dir is readable and the
+  # platform is supported (the sidecar may still be starting)
   - serve_files
 provides_hooks:
   - pre_tool_call
 version: 3.2.0
 # Matching paired app release (protocol 3, ALPN iroh-channel/2):
-matching_app: hermes-iroh-app@0.16.1
+matching_app: hermes-iroh-app@0.17.0
 description: >
   Peer-to-peer Iroh channel for Hermes Agent with inbound image and file
   attachments and same-turn generative UI (present, prompt_user, render_spec).
@@ -57,11 +58,32 @@ optional_env:
     description: "Response content bytes forwarded per turn before response_too_large"
     prompt: Maximum response bytes per turn (default 4194304)
     password: false
+  - name: HERMES_IROH_FILES_DIR
+    description: >
+      Read-only root directory served by the blobsd sidecar. Setting it enables
+      managed blobsd install/supervision on Linux and macOS (fail-closed on
+      Windows).
+    prompt: Served read-only root directory (or empty to disable file delivery)
+    password: false
+  - name: HERMES_IROH_BLOBSD_SOCKET
+    description: >
+      Loopback control socket for the blobsd sidecar (default
+      <plugin state>/blobsd.sock).
+    prompt: blobsd control socket path (or empty for the default)
+    password: false
+  - name: HERMES_IROH_BLOBSD_BIN
+    description: >
+      Local blobsd executable for air-gapped hosts; overrides the release
+      download but is still installed and supervised by the plugin.
+    prompt: Local blobsd binary path (or empty to use the release asset)
+    password: false
 
 # --- Outbound file delivery (serve_files / `blobs-out`) -----------------------
-# `serve_files` is registered ONLY when `files_dir` is set AND the blobsd
-# sidecar (`blobsd/` Rust crate) is reachable, ALPN-matching, and its node id
-# (files.key) is allowlisted; `blobs-out` is advertised only then (fail-closed).
+# `serve_files` is registered when `files_dir` is set and readable on Linux or
+# macOS. The plugin installs and supervises a managed `blobsd` sidecar
+# (`blobsd/` Rust crate) from its own release; a healthy external sidecar is
+# used untouched. `blobs-out` is advertised only when the sidecar is ready
+# (fail-closed).
 #
 # config keys (platform config `gateway.platforms.iroh.*`, or env below):
 #   files_dir       served read-only root directory (REQUIRED for serving)

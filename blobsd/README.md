@@ -14,9 +14,27 @@ cargo build --release --manifest-path blobsd/Cargo.toml   # blobsd/
 ```
 
 Release binaries per platform are published by `.github/workflows/blobsd-release.yml`
-(tag `blobsd-v*`). `blobsd --help` prints usage.
+to the plugin's own `v<plugin version>` release: `blobsd-linux-x86_64`,
+`blobsd-linux-aarch64`, `blobsd-macos-x86_64`, `blobsd-macos-arm64`, and
+`SHA256SUMS.txt`. `blobsd --help` prints usage.
 
-## Run
+## Managed install (default)
+
+Set only `files_dir` in the plugin config. When no sidecar answers on
+`blobsd_socket`, the plugin downloads the matching asset from the plugin
+release, verifies `SHA256SUMS.txt`, installs it owner-only under the plugin
+state directory, starts it with the arguments below, pins its node id in
+`blobsd.trust`, and restarts it on crash. An external sidecar is never
+touched. `HERMES_IROH_BLOBSD_BIN=/path/to/blobsd` overrides the download for
+air-gapped hosts (still supervised); `HERMES_IROH_BLOBSD_RELEASE_BASE`
+overrides the release URL.
+
+Linux assets require glibc ≥ 2.35 (ubuntu-22.04 build); macOS assets are
+unsigned. Windows servers fail closed.
+
+## Run (external hardened mode)
+
+Run the sidecar yourself with the systemd unit as an example:
 
 ```bash
 blobsd --root /path/to/files \
@@ -48,7 +66,15 @@ credential; never log it. Blobs ALPN served: see `ping.alpn`
 
 ## Install with the plugin
 
+### Managed (default)
+
+Set `files_dir` to the served root and restart the gateway. The plugin installs
+and supervises the matching binary; no manual key or allowlist entry for the
+sidecar is needed. `/iroh_info` reports `files: ready (managed, ...)`.
+
+### External
+
 Place the `blobsd` binary alongside the plugin, run it (or the systemd unit),
 set `files_dir` to the served root and `blobsd_socket` to the control socket,
-allowlist its node id, then `serve_files` + `blobs-out` activate. The plugin
-fails closed when `files_dir` is unset or the sidecar is unreachable.
+and allowlist its node id. The plugin uses it as-is and never manages it. The
+plugin fails closed when `files_dir` is unset or the sidecar is unreachable.

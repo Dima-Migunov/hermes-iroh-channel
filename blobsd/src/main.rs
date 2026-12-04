@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
 
     // Key: created once, never regenerated, strict permissions.
     let secret_bytes = load_or_create_key(&cfg.key_path)
-        .with_context(|| format!("loading key {}", cfg.key_path.display()))?;
+        .with_context(|| "loading files key")?;
     let secret = SecretKey::from_bytes(&secret_bytes);
     let node_id = secret.public().to_string().to_ascii_lowercase();
 
@@ -131,7 +131,7 @@ async fn main() -> Result<()> {
         // Refuse to clobber anything that is not our stale socket.
         let meta = std::fs::symlink_metadata(&socket_path)?;
         if meta.file_type().is_symlink() || !is_socket(&meta) {
-            bail!("control socket path {} exists and is not a socket", socket_path.display());
+            bail!("control socket path exists and is not a socket");
         }
         std::fs::remove_file(&socket_path).ok();
     }
@@ -146,8 +146,7 @@ async fn main() -> Result<()> {
         endpoint: endpoint.clone(),
     };
 
-    let root_display = cfg.root.to_string_lossy().into_owned();
-    eprintln!("blobsd ready node_id={} root={} socket={}", ctx.node_id, root_display, socket_path.display());
+    eprintln!("blobsd ready node_id={}", ctx.node_id);
 
     let accept = async {
         loop {

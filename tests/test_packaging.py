@@ -91,10 +91,14 @@ def test_default_state_dir_follows_the_installed_plugin(monkeypatch):
 
 
 def test_declared_env_vars_are_read_by_transport():
-    transport_source = (ROOT / "transport.py").read_text(encoding="utf-8")
+    source = (
+        (ROOT / "transport.py").read_text(encoding="utf-8")
+        + (ROOT / "blobsd.py").read_text(encoding="utf-8")
+        + (ROOT / "blobsd_manager.py").read_text(encoding="utf-8")
+    )
 
     for name in declared_env_names():
-        assert name in transport_source, f"{name} is declared but never read"
+        assert name in source, f"{name} is declared but never read"
 
 
 def test_declared_env_vars_are_documented():

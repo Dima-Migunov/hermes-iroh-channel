@@ -404,12 +404,12 @@ A malformed or unsupported hello receives
 indicates a pre-protocol-3 server; `unauthorized`, `rate_limited`, `timeout`, and
 transport failures must not be treated as capability absence.
 
-When outbound file delivery is configured and the `blobsd` sidecar is reachable,
-healthy, ALPN-matching, and its node id is allowlisted, the server lists an extra
-`blobs-out` feature in `features`. A protocol-3 client that predates this feature
-treats the unknown feature as absent. `file_ref` frames are sent only when the
-client also advertises `blobs-out` in its own hello `features` list (unknown
-client features are ignored); see *Outbound file delivery*.
+When outbound file delivery is configured (`files_dir`) and the `blobsd`
+sidecar is ready, the server lists an extra `blobs-out` feature in `features`.
+A protocol-3 client that predates this feature treats the unknown feature as
+absent. `file_ref` frames are sent only when the client also advertises
+`blobs-out` in its own hello `features` list (unknown client features are
+ignored); see *Outbound file delivery*.
 
 ### Frame types
 
@@ -949,6 +949,7 @@ endpoint: running
 alpn: iroh-channel/2
 relay: default
 allowlist entries: 2
+files: ready (managed, version 0.1.0, alpn /iroh-bytes/4)
 state dir: /home/you/.hermes/plugins/iroh-channel
 ```
 
@@ -971,6 +972,9 @@ hint: the endpoint is not connected; set gateway.platforms.iroh.enabled=true and
   host, port, and path only), or `invalid configuration` when the setting cannot
   be parsed. Userinfo and query strings never appear.
 - `allowlist entries` counts the effective union of the file and the environment.
+- `files` is `disabled`, `starting`, `ready (managed|external, version, alpn)`,
+  or `unavailable (reason)`. It never prints the served root, control-socket
+  path, or tickets; see *Outbound file delivery*.
 - `hint` appears only while the endpoint is not running. It names the missing
   SDK and the re-enable step, an unreadable key and the state directory, or the
   platform flag and the outside-the-gateway restart, in that order.
@@ -1019,14 +1023,23 @@ revocation confirmation.
 
 ### Outbound file delivery
 
-When `files_dir` is set and the `blobsd` sidecar is running and healthy, the
-model-facing `serve_files` tool is registered (`provides_tools`) and `blobs-out`
-is advertised. The model calls `serve_files` with `paths` (1-10, relative to the
-served root, no `..`, no absolute paths, regular files only, symlink escapes
-rejected; archive directories first) and an optional `caption` (<=2000 chars).
-The tool returns one entry per file (`name`, `mime`, `size`,
-`offered_for_download`); it never returns tickets, file contents, or absolute
-paths. Per call: max 10 files; max file size 256 GiB
+Set `files_dir` (a readable directory) and restart the gateway. On Linux and
+macOS the plugin manages the rest: when no sidecar answers on `blobsd_socket`,
+it downloads the `blobsd` asset for the host from the plugin's own
+`v<version>` GitHub Release, verifies it against `SHA256SUMS.txt`, installs it
+owner-only under the plugin state directory, starts it, pins its node id in
+`blobsd.trust`, and restarts it if it crashes. A healthy external sidecar is
+used untouched. Windows servers fail closed.
+
+The model-facing `serve_files` tool is registered whenever `files_dir` is
+readable and the platform is supported. While the sidecar is downloading or
+starting, calls return a generic retryable error; `blobs-out` is advertised
+only when the sidecar is ready. The model calls `serve_files` with `paths`
+(1-10, relative to the served root, no `..`, no absolute paths, regular files
+only, symlink escapes rejected; archive directories first) and an optional
+`caption` (<=2000 chars). The tool returns one entry per file (`name`, `mime`,
+`size`, `offered_for_download`); it never returns tickets, file contents, or
+absolute paths. Per call: max 10 files; max file size 256 GiB
 (`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`). If no connected client on the
 session negotiated `blobs-out`, the tool returns an error and no `file_ref` is
 sent. For each file the adapter emits a `file_ref` frame between the tool
@@ -1042,9 +1055,27 @@ credentials treated as secrets (never logged, never in tool args/results).
 Config keys (platform `gateway.platforms.iroh.*`, or env
 `HERMES_IROH_FILES_DIR` / `HERMES_IROH_BLOBSD_SOCKET`):
 `files_dir` (required for serving; read-only root), `blobsd_socket`
-(default `~/.hermes/plugins/iroh-channel/blobsd.sock`). See `blobsd/` for the
-sidecar crate, key (`files.key`, same rules as `node.key`), allowlist, and
-packaging. Older apps ignore `file_ref`; older plugins simply lack the tool.
+(default `~/.hermes/plugins/iroh-channel/blobsd.sock`).
+
+- **Managed mode (default).** Only `files_dir` is required. The sidecar binary
+  comes from the matching plugin release; a download failure retries five times
+  quickly, then every five minutes while the gateway runs. Checksum mismatch
+  deletes the temporary file and never executes it. `/iroh_info` reports
+  `files: starting|ready|unavailable` without roots, socket paths, or tickets.
+- **Air-gapped hosts.** Set `HERMES_IROH_BLOBSD_BIN=/path/to/blobsd`; the local
+  executable is still supervised. External mirrors can set
+  `HERMES_IROH_BLOBSD_RELEASE_BASE` to a compatible release URL.
+- **External hardened mode.** Run `blobsd` yourself (see
+  `blobsd/systemd/blobsd.service`), allowlist its node id in the channel
+  allowlist, and set `blobsd_socket`. The plugin detects it over the control
+  socket and never downloads, starts, stops, or replaces it.
+- **Platforms.** Linux binaries are gnu builds from ubuntu-22.04 and require
+  glibc >= 2.35; macOS binaries are unsigned. Windows servers are unsupported
+  and fail closed (no tool, no `blobs-out`).
+- **Updates and rollback.** The next gateway start replaces a managed binary
+  from the new plugin release and restarts the child. Older apps ignore
+  `file_ref`; older plugins simply lack the tool. The managed child stops with
+  the gateway and leaves no system service behind.
 
 ## Delivery behavior and limitations
 
@@ -1053,10 +1084,10 @@ packaging. Older apps ignore `file_ref`; older plugins simply lack the tool.
   `done`.
 - **Inbound attachments.** Users can send images and files for the current turn,
   and Hermes stages them for that turn. Replies remain streamed plain text.
-- **Outbound files (optional).** When `files_dir` + the `blobsd` sidecar are
-  configured, `serve_files` + `blobs-out` deliver agent files to capable clients
-  via `file_ref` (see *Outbound file delivery*); otherwise the platform hint
-  says assistant-to-user file delivery is not supported.
+- **Outbound files (optional).** When `files_dir` is configured (managed or
+  external `blobsd` sidecar), `serve_files` + `blobs-out` deliver agent files
+  to capable clients via `file_ref` (see *Outbound file delivery*); otherwise
+  the platform hint says assistant-to-user file delivery is not supported.
 - **No typing indicators.** `send_typing` is a no-op.
 - **No editing or deletion.** `delete_message` returns `False`; edits are
   interpreted as stream progress, not as message mutations.

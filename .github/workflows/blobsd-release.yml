@@ -1,40 +1,71 @@
 name: blobsd-release
 
+# Attach the sidecar binaries to the plugin's own `v*` GitHub Release.
+# The plugin release is created by scripts/release.py; this workflow builds
+# the matching assets and uploads them (and SHA256SUMS.txt) to that release.
 on:
-  push:
-    tags: ["blobsd-v*"]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing plugin release tag (vX.Y.Z)
+        required: true
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.release.tag_name, 'v')
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: blobsd-x86_64-linux }
-          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, name: blobsd-aarch64-linux }
-          - { os: macos-latest, target: x86_64-apple-darwin, name: blobsd-x86_64-macos }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: blobsd-aarch64-macos }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: blobsd-x86_64-windows }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: blobsd-linux-x86_64 }
+          - { os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, asset: blobsd-linux-aarch64 }
+          - { os: macos-14, target: x86_64-apple-darwin, asset: blobsd-macos-x86_64 }
+          - { os: macos-14, target: aarch64-apple-darwin, asset: blobsd-macos-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Install aarch64 Linux linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Build blobsd
-        run: cargo build --release --target ${{ matrix.target }} --manifest-path blobsd/Cargo.toml
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --locked --release --target ${{ matrix.target }} --manifest-path blobsd/Cargo.toml
       - name: Package
-        shell: bash
         run: |
           mkdir -p dist
-          bin=blobsd; ext=""
-          case "${{ matrix.os }}" in windows-latest) bin=blobsd.exe; ext=.exe;; esac
-          cp "blobsd/target/${{ matrix.target }}/release/$bin" "dist/${{ matrix.name }}$ext"
+          cp "blobsd/target/${{ matrix.target }}/release/blobsd" "dist/${{ matrix.asset }}"
+          chmod 0755 "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: dist/*
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum blobsd-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attach assets to the plugin release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$TAG" dist/blobsd-* dist/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"

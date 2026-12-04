@@ -286,6 +286,7 @@ def test_documented_environment_variables_exist_in_code():
         (README.parent / "transport.py").read_text(encoding="utf-8")
         + (README.parent / "gateway_adapter.py").read_text(encoding="utf-8")
         + (README.parent / "blobsd.py").read_text(encoding="utf-8")
+        + (README.parent / "blobsd_manager.py").read_text(encoding="utf-8")
     )
 
     assert documented
