@@ -31,8 +31,9 @@ def test_blobsd_release_workflow_attaches_sidecar_assets_to_plugin_release():
         encoding="utf-8"
     )
 
-    assert "release:" in workflow
-    assert "types: [published]" in workflow
+    assert "workflow_call:" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert "types: [published]" not in workflow
     assert "blobsd-v*" not in workflow
     assert "ubuntu-22.04" in workflow
     for asset in (
@@ -42,10 +43,22 @@ def test_blobsd_release_workflow_attaches_sidecar_assets_to_plugin_release():
         "blobsd-macos-arm64",
     ):
         assert asset in workflow
+    assert "ref: ${{ inputs.tag }}" in workflow
     assert "sha256sum blobsd-* > SHA256SUMS.txt" in workflow
     assert "gh release upload" in workflow
     assert "--repo" in workflow
     assert "SHA256SUMS.txt" in workflow
+
+
+def test_release_workflow_builds_assets_after_creating_the_tag():
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "outputs:\n      tag:" in workflow
+    assert "git describe --tags --abbrev=0" in workflow
+    assert "uses: ./.github/workflows/blobsd-release.yml" in workflow
+    assert "tag: ${{ needs.release.outputs.tag }}" in workflow
 
 
 def test_release_guidance_requires_a_paired_protocol3_release():

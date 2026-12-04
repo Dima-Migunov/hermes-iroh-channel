@@ -1,25 +1,28 @@
 name: blobsd-release
 
-# Attach the sidecar binaries to the plugin's own `v*` GitHub Release.
-# The plugin release is created by scripts/release.py; this workflow builds
-# the matching assets and uploads them (and SHA256SUMS.txt) to that release.
+# Build and attach the sidecar binaries to the plugin's own `v*` release.
+# Called by release.yml after the release job creates the tag, because a
+# release created with GITHUB_TOKEN does not trigger a separate workflow.
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: Plugin release tag (vX.Y.Z)
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
         description: Existing plugin release tag (vX.Y.Z)
         required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.event.release.tag_name, 'v')
+    if: startsWith(inputs.tag, 'v')
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +34,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -67,5 +72,5 @@ jobs:
       - name: Attach assets to the plugin release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" dist/blobsd-* dist/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
