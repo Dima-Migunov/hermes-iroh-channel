@@ -211,13 +211,15 @@ SERVE_FILES_CAPTION_MAX = 2000
 _SERVE_FILES_SCHEMA = {
     "name": SERVE_FILES_TOOL_NAME,
     "description": (
-        "Offer one or more files to the client for download. Paths are relative "
-        "to the served root; no `..`, no absolute paths, regular files only, "
-        "symlink escapes rejected. 1-10 paths per call; optional caption "
-        "(<=2000 chars). Files are delivered as blob transfers, not inline "
-        "text; use ordinary text or generative UI for directory listings. "
-        "Only available when file serving is configured; results contain no "
-        "file contents."
+        "Offer one or more files to the client for download, only when the user "
+        "explicitly asks to send or receive a file in the current message; "
+        "finding, naming, or listing a file is not a request to send it. Paths "
+        "are relative to the served root; no `..`, no absolute paths, regular "
+        "files only, symlink escapes rejected. 1-10 paths per call; optional "
+        "caption (<=2000 chars). Files are delivered as blob transfers, not "
+        "inline text; use ordinary text or generative UI for directory "
+        "listings. Only available when file serving is configured; results "
+        "contain no file contents."
     ),
     "parameters": {
         "type": "object",

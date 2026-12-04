@@ -468,5 +468,15 @@ def test_platform_hint_both_ways():
     assert "10" in on  # per-call cap
     assert "256" in on  # size cap
     assert "directory listing" in on.lower() or "directory listings" in on.lower()
+    assert "explicitly asks" in on.lower()
+    assert "not a request to send" in on.lower()
     # legacy clause removed only when registered
     assert "Assistant-to-user file delivery is not supported" not in on
+
+
+def test_serve_files_schema_requires_explicit_request():
+    import tools
+
+    description = tools._SERVE_FILES_SCHEMA["description"].lower()
+    assert "explicitly asks" in description
+    assert "not a request to send" in description
