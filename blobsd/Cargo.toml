@@ -15,7 +15,7 @@ name = "blobsd"
 path = "src/lib.rs"
 
 [dependencies]
-iroh = "1.5.0"
+iroh = "1.6.0"
 iroh-blobs = "0.105.0"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

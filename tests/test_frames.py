@@ -136,6 +136,16 @@ def test_alpn_and_hello_constants_are_stable():
         "generative-ui",
         "ui-control",
     )
+    assert transport.MODEL_CATALOG_FEATURE == "models"
+    assert transport.MAX_MODEL_PROVIDERS == 100
+    assert transport.MAX_MODELS_PER_PROVIDER == 500
+    assert transport.MAX_MODEL_IDS == 5000
+    assert transport.MAX_MODEL_CATALOG_BYTES == 1024 * 1024
+    assert transport.MAX_MODEL_PROVIDER_SLUG == 128
+    assert transport.MAX_MODEL_PROVIDER_NAME == 200
+    assert transport.MAX_MODEL_ID == 256
+    assert transport.MAX_MODEL_CURRENT == 256
+    assert transport.MAX_MODEL_TOTAL == 1_000_000
 
 
 def test_parse_valid_hello():
@@ -194,6 +204,9 @@ def test_error_constants_are_stable():
     assert transport.ERR_INVALID_ATTACHMENT == "invalid_attachment"
     assert transport.ERR_ATTACHMENT_TOO_LARGE == "attachment_too_large"
     assert transport.ERR_ATTACHMENT_REJECTED == "attachment_rejected"
+    assert (
+        transport.ERR_MODEL_CATALOG_UNAVAILABLE == "model_catalog_unavailable"
+    )
     assert transport.ERROR_VALUES == frozenset(
         {
             "invalid_prompt",
@@ -208,6 +221,7 @@ def test_error_constants_are_stable():
             "invalid_attachment",
             "attachment_too_large",
             "attachment_rejected",
+            "model_catalog_unavailable",
         }
     )
 

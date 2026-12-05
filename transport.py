@@ -62,6 +62,18 @@ MAX_COMMAND_ARGS_HINT = 512
 MAX_COMMAND_ALIASES = 16
 MAX_COMMAND_SUBCOMMANDS = 64
 COMMAND_ARGUMENT_MODES = frozenset({"options", "text", "mixed"})
+# Model catalog bounds: one `models` response gets its own larger line cap and
+# keeps provider/model order while trimming excess from the tail.
+MODEL_CATALOG_FEATURE = "models"
+MAX_MODEL_PROVIDERS = 100
+MAX_MODELS_PER_PROVIDER = 500
+MAX_MODEL_IDS = 5000
+MAX_MODEL_CATALOG_BYTES = 1024 * 1024
+MAX_MODEL_PROVIDER_SLUG = 128
+MAX_MODEL_PROVIDER_NAME = 200
+MAX_MODEL_ID = 256
+MAX_MODEL_CURRENT = 256
+MAX_MODEL_TOTAL = 1_000_000
 MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
 ATTACHMENT_CLIENT_CHUNK_BYTES = 36 * 1024
 PROMPT_READ_CHUNK = 4096
@@ -97,6 +109,7 @@ ERR_RESPONSE_TOO_LARGE = "response_too_large"
 ERR_INVALID_ATTACHMENT = "invalid_attachment"
 ERR_ATTACHMENT_TOO_LARGE = "attachment_too_large"
 ERR_ATTACHMENT_REJECTED = "attachment_rejected"
+ERR_MODEL_CATALOG_UNAVAILABLE = "model_catalog_unavailable"
 
 ERROR_VALUES = frozenset(
     {
@@ -112,6 +125,7 @@ ERROR_VALUES = frozenset(
         ERR_INVALID_ATTACHMENT,
         ERR_ATTACHMENT_TOO_LARGE,
         ERR_ATTACHMENT_REJECTED,
+        ERR_MODEL_CATALOG_UNAVAILABLE,
     }
 )
 
