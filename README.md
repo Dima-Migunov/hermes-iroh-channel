@@ -210,6 +210,51 @@ To work from a local checkout instead, copy the directory into
 `hermes plugins install` takes a catalog name, `owner/repo`, or a Git URL — a
 local filesystem path is not a supported source.
 
+### Updating an installed plugin
+
+```bash
+hermes plugins check-updates
+hermes plugins update iroh-channel
+hermes gateway restart
+```
+
+If outbound file serving is configured (`files_dir` set, so the plugin supervises
+`blobsd`), stop the gateway before replacing the plugin directory:
+
+```bash
+hermes gateway stop
+hermes plugins update iroh-channel
+chmod 700 ~/.hermes/plugins/iroh-channel/blobsd
+hermes gateway start
+```
+
+Two update-time quirks make this necessary:
+
+- The installer publishes by replacing the plugin directory. A running managed
+  sidecar owns `blobsd.sock` there, so the replace fails with
+  `No such device or address`.
+- A fresh checkout writes `blobsd/` with mode `0775`. The manager requires `0700`
+  and otherwise stays quietly `unavailable` — no child, no socket, and no new
+  `blobsd ready` line — while the gateway itself looks healthy.
+
+A pinned install (`pinned@<sha>`) is not moved by `plugins update`; install the
+desired commit explicitly with the gateway stopped:
+
+```bash
+hermes gateway stop
+hermes plugins install Dima-Migunov/hermes-iroh-channel --ref <sha> --force --yes-deps --enable
+chmod 700 ~/.hermes/plugins/iroh-channel/blobsd
+hermes gateway start
+```
+
+After either path, confirm the managed sidecar is healthy:
+
+```bash
+pgrep -af blobsd/bin/blobsd
+ls -l ~/.hermes/plugins/iroh-channel/blobsd.sock
+tail -3 ~/.hermes/plugins/iroh-channel/blobsd/blobsd.log
+```
+
 ## Configuration
 
 State lives in the plugin directory itself, so nothing has to be configured: the
