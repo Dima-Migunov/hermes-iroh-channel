@@ -1529,6 +1529,9 @@ class StreamSession:
         if max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be positive")
         self._send = send
+        # Tool handlers run on their own worker loop; iroh's uniffi bridge is
+        # configured with the gateway loop, so writes must stay on it.
+        self._loop = asyncio.get_running_loop()
         self.node_id = node_id
         self.session_id = session_id
         self.chat_id = chat_id
@@ -1645,6 +1648,45 @@ class StreamSession:
         return True
 
     async def emit_file_ref(
+        self,
+        *,
+        frame_id: str,
+        tool_call_id: str,
+        name: str,
+        mime: str,
+        size: int,
+        ticket: str,
+    ) -> bool:
+        """Offer one file from any event loop.
+
+        ``serve_files`` runs on a worker loop (``tools.context.run_async``);
+        iroh's uniffi bridge is bound to the loop the endpoint was created on,
+        so a direct cross-loop ``write_all`` raises ``RuntimeError`` and ends
+        the turn. Hop to the session's loop and return the result.
+        """
+        if asyncio.get_running_loop() is self._loop:
+            return await self._emit_file_ref(
+                frame_id=frame_id,
+                tool_call_id=tool_call_id,
+                name=name,
+                mime=mime,
+                size=size,
+                ticket=ticket,
+            )
+        future = asyncio.run_coroutine_threadsafe(
+            self._emit_file_ref(
+                frame_id=frame_id,
+                tool_call_id=tool_call_id,
+                name=name,
+                mime=mime,
+                size=size,
+                ticket=ticket,
+            ),
+            self._loop,
+        )
+        return await asyncio.wrap_future(future)
+
+    async def _emit_file_ref(
         self,
         *,
         frame_id: str,

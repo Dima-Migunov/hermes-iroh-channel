@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -128,8 +129,10 @@ def test_file_ref_line_within_64kib():
 class _Send:
     def __init__(self):
         self.lines = []
+        self.loops = []
 
     async def write_all(self, data: bytes):
+        self.loops.append(asyncio.get_running_loop())
         self.lines.append(data)
 
     async def finish(self):
@@ -167,6 +170,35 @@ async def test_emit_file_ref_succeeds_once_the_frame_is_written():
     assert sess.cancelled is True
     # A later emission has no live stream.
     assert await sess.emit_file_ref(frame_id="b", tool_call_id="t", name="n", mime="m", size=1, ticket="x") is False
+
+
+def test_emit_file_ref_from_a_worker_loop_runs_on_the_session_loop():
+    async def scenario():
+        send = _Send()
+        sess = transport.StreamSession(send, node_id="n", session_id="s", chat_id="c")
+        sess.blobs_out_negotiated = True
+        await sess.start()
+        session_loop = asyncio.get_running_loop()
+        result = {}
+
+        def worker():
+            result["ok"] = asyncio.run(
+                sess.emit_file_ref(
+                    frame_id="a", tool_call_id="t", name="n", mime="m", size=1, ticket="x"
+                )
+            )
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        while thread.is_alive():
+            await asyncio.sleep(0.01)
+        thread.join()
+        return send, session_loop, result
+
+    send, session_loop, result = asyncio.run(scenario())
+
+    assert result["ok"] is True
+    assert send.loops and all(loop is session_loop for loop in send.loops)
 
 
 @pytest.mark.asyncio
