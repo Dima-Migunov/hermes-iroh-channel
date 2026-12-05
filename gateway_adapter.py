@@ -383,6 +383,192 @@ class ResponseRouter:
 PendingUICall = Any  # plain object: stream, session, ids, mode, future
 
 
+# Plugin slash commands served even when the Hermes command registry cannot be
+# imported (same names/descriptions as their `ctx.register_command` calls).
+_FALLBACK_COMMANDS = (
+    (
+        "iroh_info",
+        "iroh-info",
+        "Show the Iroh node id, ticket, relay mode, and allowlist size",
+        "",
+    ),
+    (
+        "iroh_allow",
+        "iroh-allow",
+        "Authorize a client node id: /iroh_allow <client_node_id>",
+        "<client_node_id>",
+    ),
+    (
+        "iroh_revoke",
+        "iroh-revoke",
+        "Revoke a client node id: /iroh_revoke <client_node_id>",
+        "<client_node_id>",
+    ),
+)
+
+
+def _fallback_plugin_commands() -> dict[str, dict]:
+    entries: dict[str, dict] = {}
+    for name, alias, description, args_hint in _FALLBACK_COMMANDS:
+        meta = {"description": description, "args_hint": args_hint}
+        entries[name] = meta
+        entries[alias] = meta
+    return entries
+
+
+def _normalize_command_name(name: str) -> str:
+    return name.strip().lstrip("/").lower().replace("_", "-")
+
+
+def build_command_catalog() -> list[dict]:
+    """Gateway-available built-ins plus plugin slash commands, built lazily.
+
+    Returns registry-shaped entries; `transport.clean_command_catalog` applies
+    the wire bounds. Any Hermes import or registry failure degrades to this
+    plugin's own commands so the hello still succeeds.
+    """
+    try:
+        from hermes_cli import commands as hermes_commands
+    except Exception:
+        return _fallback_command_catalog()
+
+    normalize = getattr(
+        hermes_commands, "normalize_command_name", _normalize_command_name
+    )
+    infer_mode = getattr(hermes_commands, "infer_argument_mode", None)
+    is_available = getattr(hermes_commands, "_is_gateway_available", None)
+    overrides = None
+    if callable(is_available):
+        resolve_gates = getattr(hermes_commands, "_resolve_config_gates", None)
+        if callable(resolve_gates):
+            try:
+                overrides = resolve_gates()
+            except Exception:
+                overrides = None
+
+    try:
+        registry = list(getattr(hermes_commands, "COMMAND_REGISTRY", ()))
+    except Exception:
+        return _fallback_command_catalog()
+
+    catalog: list[dict] = []
+    builtin_keys: set[str] = set()
+    for command in registry:
+        name = getattr(command, "name", None)
+        if not isinstance(name, str) or not name:
+            continue
+        aliases = [
+            alias
+            for alias in getattr(command, "aliases", ()) or ()
+            if isinstance(alias, str) and alias
+        ]
+        builtin_keys.add(normalize(name))
+        builtin_keys.update(normalize(alias) for alias in aliases)
+        if callable(is_available):
+            try:
+                available = is_available(command, overrides)
+            except TypeError:
+                try:
+                    available = is_available(command)
+                except Exception:
+                    available = not getattr(command, "cli_only", False)
+            except Exception:
+                available = not getattr(command, "cli_only", False)
+        else:
+            available = not getattr(command, "cli_only", False)
+        if not available:
+            continue
+        describe = getattr(command, "describe", None)
+        try:
+            description = (
+                describe()
+                if callable(describe)
+                else getattr(command, "description", "")
+            )
+        except Exception:
+            description = getattr(command, "description", "")
+        argument_mode = None
+        if callable(infer_mode):
+            try:
+                argument_mode = infer_mode(command)
+            except Exception:
+                argument_mode = getattr(command, "argument_mode", None)
+        else:
+            argument_mode = getattr(command, "argument_mode", None)
+        catalog.append(
+            {
+                "name": name,
+                "description": description,
+                "category": getattr(command, "category", ""),
+                "args_hint": getattr(command, "args_hint", ""),
+                "argument_mode": argument_mode,
+                "aliases": aliases,
+                "subcommands": [
+                    subcommand
+                    for subcommand in getattr(command, "subcommands", ()) or ()
+                    if isinstance(subcommand, str) and subcommand
+                ],
+            }
+        )
+
+    try:
+        from hermes_cli import plugins as hermes_plugins
+
+        plugin_commands = hermes_plugins.get_plugin_commands() or {}
+        if not isinstance(plugin_commands, dict):
+            raise TypeError("plugin commands must be a dict")
+    except Exception:
+        plugin_commands = _fallback_plugin_commands()
+
+    plugin_entries: dict[str, dict] = {}
+    for name, meta in plugin_commands.items():
+        if not isinstance(name, str) or not isinstance(meta, dict):
+            continue
+        key = normalize(name)
+        if key in builtin_keys:
+            continue
+        existing = plugin_entries.get(key)
+        if existing is not None:
+            if name != existing["name"] and name not in existing["aliases"]:
+                existing["aliases"].append(name)
+            continue
+        hint = meta.get("args_hint")
+        hint = hint.strip() if isinstance(hint, str) else ""
+        argument_mode = meta.get("argument_mode")
+        if argument_mode not in transport.COMMAND_ARGUMENT_MODES:
+            argument_mode = "text" if hint else None
+        description = meta.get("description")
+        entry = {
+            "name": name,
+            "description": (
+                description if isinstance(description, str) else "Plugin command"
+            ),
+            "category": "Plugins",
+            "args_hint": hint,
+            "argument_mode": argument_mode,
+            "aliases": [],
+            "subcommands": [],
+        }
+        plugin_entries[key] = entry
+        catalog.append(entry)
+    return catalog
+
+
+def _fallback_command_catalog() -> list[dict]:
+    return [
+        {
+            "name": name,
+            "description": description,
+            "category": "Plugins",
+            "args_hint": args_hint,
+            "argument_mode": "text" if args_hint else None,
+            "aliases": [alias],
+            "subcommands": [],
+        }
+        for name, alias, description, args_hint in _FALLBACK_COMMANDS
+    ]
+
+
 class ChannelService:
     """Process-wide transport owner shared by the adapter and commands."""
 
@@ -962,6 +1148,7 @@ class ChannelService:
             )
             server.on_ui_response = self.resolve_ui_response
             server.blobs_out_probe = self.blobs_out_available
+            server.command_catalog_provider = build_command_catalog
             await server.start()
             self.server = server
             if self.blobsd_manager is not None:

@@ -68,12 +68,29 @@ def test_documented_hello_examples_match_the_codec():
     assert lines == [
         '{"type":"hello","protocol":3}',
         '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}',
+        '{"type":"hello","protocol":3,"commands":true}',
+        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
     ]
     response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
     assert json.loads(lines[1]) == response == {
         "type": "hello",
         "protocol": 3,
         "features": ["attachments", "generative-ui", "ui-control"],
+    }
+    assert transport.hello_requests_commands(lines[2].encode("utf-8") + b"\n")
+    assert json.loads(lines[3]) == response | {
+        "commands": transport.clean_command_catalog(
+            [
+                {
+                    "name": "new",
+                    "description": "Start a new session (fresh session ID + history)",
+                    "category": "Session",
+                    "argument_mode": "text",
+                    "args_hint": "[name]",
+                    "aliases": ["reset"],
+                }
+            ]
+        )
     }
 
 

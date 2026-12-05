@@ -395,6 +395,25 @@ An attachment-capable server replies with one line and finishes its response sid
 {"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}
 ```
 
+A client can also ask for the gateway's slash-command catalog:
+
+```json
+{"type":"hello","protocol":3,"commands":true}
+```
+
+The reply then carries a bounded `commands` array. Each entry has `name`,
+`description`, `category`, and `argument_mode` (which may be `null`), plus
+optional `args_hint`, `aliases`, and `subcommands`:
+
+```json
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}
+```
+
+The catalog lists gateway-available built-in commands and plugin commands,
+merges alternate spellings into aliases, omits CLI-only commands, and caps the
+response at 200 entries and the ordinary 64 KiB hello line. Servers that predate
+the flag ignore it and answer with the feature-only response.
+
 The hello stream creates no conversation, emits no `start`, and invokes no agent.
 Do not reuse it for a prompt. Open a separate stream for the actual turn. Legacy
 text-only clients need no hello.
@@ -418,8 +437,8 @@ for forward compatibility.
 
 | Type | Direction | Fields |
 | --- | --- | --- |
-| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3` |
-| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`; optional `commands`: `true` requests the bounded command catalog |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available; plus a bounded `commands` array when the request asked for it |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; `blobs-out` opts in to `file_ref`) |
 | `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
 | `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |

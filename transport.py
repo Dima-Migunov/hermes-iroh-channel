@@ -52,6 +52,16 @@ UI_RESPONSE_TYPES = frozenset({"answer", "spec_validation"})
 MAX_METADATA_BYTES = 4096
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+# Command catalog bounds: the opt-in hello never spends more than the ordinary
+# 64 KiB line, and malformed registry fields are dropped instead of encoded.
+MAX_COMMANDS = 200
+MAX_COMMAND_NAME = 64
+MAX_COMMAND_DESCRIPTION = 300
+MAX_COMMAND_CATEGORY = 64
+MAX_COMMAND_ARGS_HINT = 512
+MAX_COMMAND_ALIASES = 16
+MAX_COMMAND_SUBCOMMANDS = 64
+COMMAND_ARGUMENT_MODES = frozenset({"options", "text", "mixed"})
 MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
 ATTACHMENT_CLIENT_CHUNK_BYTES = 36 * 1024
 PROMPT_READ_CHUNK = 4096
@@ -1069,6 +1079,65 @@ def error_frame(message: str) -> dict:
     return {"type": "error", "message": message}
 
 
+def clean_command_entry(entry: Any) -> Optional[dict]:
+    """One bounded catalog entry, or None when the registry field is malformed."""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or not name or len(name) > MAX_COMMAND_NAME:
+        return None
+    description = entry.get("description", "")
+    category = entry.get("category", "")
+    args_hint = entry.get("args_hint", "")
+    if not isinstance(description, str) or len(description) > MAX_COMMAND_DESCRIPTION:
+        return None
+    if not isinstance(category, str) or len(category) > MAX_COMMAND_CATEGORY:
+        return None
+    if not isinstance(args_hint, str) or len(args_hint) > MAX_COMMAND_ARGS_HINT:
+        return None
+    argument_mode = entry.get("argument_mode")
+    if argument_mode is not None and argument_mode not in COMMAND_ARGUMENT_MODES:
+        return None
+
+    cleaned: dict = {
+        "name": name,
+        "description": description,
+        "category": category,
+        "argument_mode": argument_mode,
+    }
+    if args_hint:
+        cleaned["args_hint"] = args_hint
+    for field, limit in (
+        ("aliases", MAX_COMMAND_ALIASES),
+        ("subcommands", MAX_COMMAND_SUBCOMMANDS),
+    ):
+        value = entry.get(field)
+        if not isinstance(value, (list, tuple)):
+            continue
+        names = [
+            item
+            for item in value[:limit]
+            if isinstance(item, str) and 0 < len(item) <= MAX_COMMAND_NAME
+        ]
+        if names:
+            cleaned[field] = names
+    return cleaned
+
+
+def clean_command_catalog(entries: Any) -> list[dict]:
+    """Bounded, valid catalog in registry order; invalid entries are omitted."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    catalog: list[dict] = []
+    for entry in entries:
+        if len(catalog) >= MAX_COMMANDS:
+            break
+        cleaned = clean_command_entry(entry)
+        if cleaned is not None:
+            catalog.append(cleaned)
+    return catalog
+
+
 def parse_hello(raw: bytes, *, blobs_out: bool = False) -> dict:
     if len(raw) > MAX_PROMPT_BYTES:
         raise PromptError(ERR_PROMPT_TOO_LARGE, "hello exceeds the size limit")
@@ -1098,6 +1167,20 @@ def parse_hello(raw: bytes, *, blobs_out: bool = False) -> dict:
         "protocol": HELLO_PROTOCOL,
         "features": features,
     }
+
+
+def hello_requests_commands(raw: bytes) -> bool:
+    """True when a protocol-3 hello opts in to the command catalog."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    text = text.rstrip("\r\n")
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(payload, dict) and payload.get("commands") is True
 
 
 def parse_hello_client_features(raw: bytes) -> tuple[str, ...]:
@@ -1806,6 +1889,9 @@ class ChannelServer:
         self.on_ui_response: Optional[Callable[[StreamSession, dict], None]] = None
         # Called at each hello; True ⇒ advertise `blobs-out` + serve_files.
         self.blobs_out_probe: Optional[Callable[[], bool]] = None
+        # Called only for a hello that opts in with `"commands":true`; returns
+        # registry-shaped entries. The transport bounds and trims them.
+        self.command_catalog_provider: Optional[Callable[[], Any]] = None
         self.bind_addr = bind_addr
         self.preset = preset
         self.turn_timeout = turn_timeout
@@ -2192,6 +2278,32 @@ class ChannelServer:
         except Exception:
             return False
 
+    def _bounded_command_catalog(self, features: list[str]) -> list[dict]:
+        provider = self.command_catalog_provider
+        if provider is None:
+            return []
+        try:
+            catalog = clean_command_catalog(provider())
+        except Exception as exc:
+            logger.debug(
+                "iroh command catalog provider failed: %s", type(exc).__name__
+            )
+            return []
+        frame = {
+            "type": "hello",
+            "protocol": HELLO_PROTOCOL,
+            "features": features,
+            "commands": catalog,
+        }
+        while catalog:
+            try:
+                if len(encode_frame(frame)) <= MAX_PROMPT_BYTES:
+                    break
+            except (TypeError, ValueError):
+                return []
+            catalog.pop()
+        return catalog
+
     def _authorize_stream(self, remote_id: str) -> bool:
         if self.allowlist.check(remote_id):
             return True
@@ -2234,6 +2346,9 @@ class ChannelServer:
                 await self._send_error(send, exc.code)
                 return
         else:
+            # Opt-in catalog: the provider is never called for a plain probe.
+            if hello_requests_commands(raw):
+                hello["commands"] = self._bounded_command_catalog(hello["features"])
             # Mutual `blobs-out` negotiation, tracked per authenticated node.
             if blobs_out and BLOBS_OUT_FEATURE in parse_hello_client_features(raw):
                 self._blobs_out_clients.add(remote_id)
