@@ -474,6 +474,15 @@ def test_platform_hint_both_ways():
     assert "Assistant-to-user file delivery is not supported" not in on
 
 
+def test_platform_hint_names_the_served_root():
+    import gateway_adapter
+
+    hint = gateway_adapter._platform_hint(False, True, "/mnt")
+    assert "`/mnt`" in hint
+    assert "relative to it" in hint
+    assert "`/mnt`" not in gateway_adapter._platform_hint(False, True)
+
+
 def test_serve_files_schema_requires_explicit_request():
     import tools
 

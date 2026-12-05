@@ -75,9 +75,15 @@ PLATFORM_HINT = BASE_PLATFORM_HINT + SEGMENT_SEPARATOR + FILE_DELIVERY_UNSUPPORT
 IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
-def _platform_hint(ui_available: bool, serve_files_available: bool = False) -> str:
+def _platform_hint(
+    ui_available: bool,
+    serve_files_available: bool = False,
+    served_root: Optional[str] = None,
+) -> str:
     if serve_files_available:
         hint = BASE_PLATFORM_HINT + SEGMENT_SEPARATOR + SERVE_FILES_GUIDANCE
+        if served_root:
+            hint += f" The served root is `{served_root}`; pass paths relative to it."
     else:
         hint = PLATFORM_HINT
     if not ui_available:
@@ -3064,7 +3070,11 @@ def register(ctx: Any) -> None:
         "adapter_factory": _adapter_factory,
         "check_fn": _check_requirements,
         "validate_config": _validate_config,
-        "platform_hint": _platform_hint(ui_available, serve_files_available),
+        "platform_hint": _platform_hint(
+            ui_available,
+            serve_files_available,
+            str(getattr(blobsd_config, "files_dir", "") or "") or None,
+        ),
         "max_message_length": 0,
         "emoji": "\U0001f517",
         "install_hint": (
