@@ -1659,16 +1659,20 @@ def _session_latency_ms(session: Any) -> int:
     return max(0, int(round((time.monotonic() - started) * 1000)))
 
 
+def _stream_source_for(adapter: Any, node_id: str, chat_id: str) -> Any:
+    return adapter.build_source(
+        chat_id=chat_id,
+        chat_name=node_id,
+        chat_type="dm",
+        user_id=node_id,
+        user_name=node_id[:12],
+    )
+
+
 def _stream_source(
     adapter: Any, session: transport.StreamSession
 ) -> Any:
-    return adapter.build_source(
-        chat_id=session.chat_id,
-        chat_name=session.node_id,
-        chat_type="dm",
-        user_id=session.node_id,
-        user_name=session.node_id[:12],
-    )
+    return _stream_source_for(adapter, session.node_id, session.chat_id)
 
 
 def _session_source(adapter: Any, session: transport.StreamSession) -> Any:
@@ -1692,6 +1696,72 @@ async def _session_model_settings(adapter: Any, source: Any) -> Any:
     except Exception:
         return None
     return settings
+
+
+def _model_picker_row(entry: Any, current_provider: str) -> dict:
+    models = _read_field(entry, "models")
+    total_models = _read_field(entry, "total_models")
+    if total_models is None and isinstance(models, (list, tuple)):
+        total_models = len(models)
+    slug = _read_field(entry, "slug")
+    is_current = _read_field(entry, "is_current")
+    if not isinstance(is_current, bool):
+        is_current = isinstance(slug, str) and slug == current_provider
+    return {
+        "slug": slug,
+        "name": _read_field(entry, "name"),
+        "models": models,
+        "total_models": total_models,
+        "is_current": is_current,
+    }
+
+
+def build_model_catalog_provider(adapter: Any) -> Optional[Callable[..., Any]]:
+    """Read a session's model catalog through Hermes' public accessors."""
+    settings_accessor = getattr(adapter, "get_session_model_settings", None)
+    providers_accessor = getattr(
+        adapter, "list_session_model_picker_providers", None
+    )
+    if not callable(settings_accessor) or not callable(providers_accessor):
+        return None
+
+    async def read_catalog(node_id: str, session_id: str) -> Any:
+        def read() -> tuple[Any, Any]:
+            source = _stream_source_for(
+                adapter, node_id, transport.make_chat_id(node_id, session_id)
+            )
+            return (
+                settings_accessor(source),
+                providers_accessor(
+                    source,
+                    max_models=transport.MAX_MODELS_PER_PROVIDER,
+                    include_moa=True,
+                ),
+            )
+
+        try:
+            settings, providers = await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.debug(
+                "iroh model catalog accessor failed: %s", type(exc).__name__
+            )
+            return None
+        if settings is None or providers is None:
+            return None
+        if not isinstance(providers, (list, tuple)):
+            return None
+        identity = _model_identity(settings)
+        current_provider = identity.get("provider", "")
+        return {
+            "providers": [
+                _model_picker_row(entry, current_provider)
+                for entry in providers
+            ],
+            "current_model": identity.get("model", ""),
+            "current_provider": current_provider,
+        }
+
+    return read_catalog
 
 
 def _turn_agent(state: Any) -> Any:
@@ -2795,6 +2865,9 @@ def build_adapter_class(
             server.set_prompt_handler(
                 build_prompt_handler(service, self, event_factory)
             )
+            model_catalog_provider = build_model_catalog_provider(self)
+            if model_catalog_provider is not None:
+                server.model_catalog_provider = model_catalog_provider
             self._mark_connected()
             return True
 

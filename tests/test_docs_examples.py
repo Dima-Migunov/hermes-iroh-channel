@@ -70,6 +70,7 @@ def test_documented_hello_examples_match_the_codec():
         '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}',
         '{"type":"hello","protocol":3,"commands":true}',
         '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
+        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","models"]}',
     ]
     response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
     assert json.loads(lines[1]) == response == {
@@ -92,6 +93,20 @@ def test_documented_hello_examples_match_the_codec():
             ]
         )
     }
+    assert json.loads(lines[4]) == transport.parse_hello(
+        lines[0].encode("utf-8") + b"\n", models=True
+    )
+
+
+def test_documented_model_catalog_examples_match_the_codec():
+    lines = json_lines(section(readme_text(), "### Model catalog"))
+
+    assert len(lines) == 2
+    request = transport.parse_models_request(lines[0].encode("utf-8") + b"\n")
+    assert request == "default"
+    response = transport.clean_model_catalog(json.loads(lines[1]))
+    assert response is not None
+    assert json.loads(lines[1]) == response
 
 
 def test_documented_attachment_examples_parse_and_match_the_declared_size():
@@ -174,6 +189,23 @@ def test_documented_limits_match_constants():
     text = readme_text()
 
     assert f"{transport.MAX_PROMPT_BYTES // 1024} KiB" in text
+    assert (
+        f"| Model catalog response line | "
+        f"{transport.MAX_MODEL_CATALOG_BYTES // (1024 * 1024)} MiB "
+        f"({transport.MAX_MODEL_CATALOG_BYTES:,} bytes) |"
+        in text
+    )
+    assert (
+        f"| Model catalog providers | {transport.MAX_MODEL_PROVIDERS} |" in text
+    )
+    assert (
+        f"| Model catalog models per provider | "
+        f"{transport.MAX_MODELS_PER_PROVIDER} |"
+        in text
+    )
+    assert (
+        f"| Model catalog models total | {transport.MAX_MODEL_IDS:,} |" in text
+    )
     assert f"{transport.MAX_DELTA_BYTES // 1024} KiB" in text
     assert f"{int(transport.PROMPT_TIMEOUT)} s" in text
     assert f"{int(transport.DEFAULT_TURN_TIMEOUT)} s" in text

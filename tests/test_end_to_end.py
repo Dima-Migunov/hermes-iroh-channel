@@ -515,3 +515,66 @@ async def test_two_sessions_get_isolated_replies(tmp_path):
             await client.close()
         await server.stop()
         await client_endpoint.close()
+
+
+async def test_model_catalog_request_end_to_end(tmp_path):
+    server, client_endpoint, adapter, service, _client_id = await build_stack(
+        tmp_path
+    )
+    adapter.get_session_model_settings = lambda source: {
+        "model": "gpt-5.1",
+        "provider": "openai",
+    }
+    adapter.list_session_model_picker_providers = (
+        lambda source, *, max_models, include_moa: [
+            {
+                "slug": "openai",
+                "name": "OpenAI",
+                "models": ["gpt-5.1"],
+                "total_models": 1,
+                "is_current": True,
+            }
+        ]
+    )
+    server.model_catalog_provider = (
+        gateway_adapter.build_model_catalog_provider(adapter)
+    )
+    hello_client = None
+    catalog_client = None
+    try:
+        await server.start()
+        addr = addr_of(server)
+        hello_client = await Client.dial(client_endpoint, addr)
+        await hello_client.send.write_all(b'{"type":"hello","protocol":3}\n')
+        await hello_client.send.finish()
+        hello = await hello_client.frame()
+        assert "models" in hello["features"]
+
+        catalog_client = await Client.dial(client_endpoint, addr)
+        await catalog_client.send.write_all(
+            b'{"type":"models","session_id":"conv-1"}\n'
+        )
+        await catalog_client.send.finish()
+        catalog = await catalog_client.frame()
+        assert catalog == {
+            "type": "models",
+            "providers": [
+                {
+                    "slug": "openai",
+                    "name": "OpenAI",
+                    "models": ["gpt-5.1"],
+                    "total_models": 1,
+                    "is_current": True,
+                }
+            ],
+            "current_model": "gpt-5.1",
+            "current_provider": "openai",
+        }
+        assert await catalog_client.recv.read(65536) == b""
+    finally:
+        if hello_client is not None:
+            await hello_client.close()
+        if catalog_client is not None:
+            await catalog_client.close()
+        await server.stop()
+        await client_endpoint.close()

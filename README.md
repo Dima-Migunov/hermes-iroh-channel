@@ -459,6 +459,42 @@ merges alternate spellings into aliases, omits CLI-only commands, and caps the
 response at 200 entries and the ordinary 64 KiB hello line. Servers that predate
 the flag ignore it and answer with the feature-only response.
 
+When the gateway exposes its public model catalog accessors, the server lists an
+extra `models` feature:
+
+```json
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","models"]}
+```
+
+### Model catalog
+
+A client that sees `models` may request the active session's provider catalog on
+a fresh stream:
+
+```json
+{"type":"models","session_id":"default"}
+```
+
+`session_id` is optional and follows the prompt rules: absent, `null`, or blank
+becomes `default`, and an invalid value yields `invalid_prompt`. The server
+answers with one `models` line and finishes the stream. The request creates no
+session, consumes no prompt rate-limit slot, and invokes no agent:
+
+```json
+{"type":"models","providers":[{"slug":"openai","name":"OpenAI","models":["gpt-5.1"],"total_models":1,"is_current":true}],"current_model":"gpt-5.1","current_provider":"openai"}
+```
+
+Each provider row carries `slug`, `name`, `models` (model id strings),
+`total_models`, and `is_current`. The response is bounded to 100 providers, 500
+models per provider, 5,000 models total, and a 1 MiB encoded line; excess is
+trimmed from the tail in provider order and malformed rows are omitted. The
+response never includes provider URLs, API keys, or unknown provider fields.
+
+If the accessors are missing, return nothing, or raise, the server replies
+`{"type":"error","message":"model_catalog_unavailable"}` and finishes the
+stream. A failed catalog read does not affect prompts, sessions, or other
+streams.
+
 The hello stream creates no conversation, emits no `start`, and invokes no agent.
 Do not reuse it for a prompt. Open a separate stream for the actual turn. Legacy
 text-only clients need no hello.
@@ -483,8 +519,10 @@ for forward compatibility.
 | Type | Direction | Fields |
 | --- | --- | --- |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`; optional `commands`: `true` requests the bounded command catalog |
-| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available; plus a bounded `commands` array when the request asked for it |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available, plus `models` when the model catalog is available; plus a bounded `commands` array when the request asked for it |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; `blobs-out` opts in to `file_ref`) |
+| `models` | client → server | `type`: `"models"`, `session_id`: optional string (same rules as a prompt) |
+| `models` | server → client | `type`: `"models"`, `providers`: array of provider rows, `current_model`: string, `current_provider`: string; one line capped at 1 MiB |
 | `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
 | `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
@@ -814,6 +852,10 @@ without repair.
 | Limit | Value |
 | --- | --- |
 | Hello, prompt, or attachment JSON line | 64 KiB (65,536 bytes) |
+| Model catalog response line | 1 MiB (1,048,576 bytes) |
+| Model catalog providers | 100 |
+| Model catalog models per provider | 500 |
+| Model catalog models total | 5,000 |
 | Delta frame content | 16 KiB |
 | Tool frame | 16 KiB |
 | Response content per turn | 4 MiB (`HERMES_IROH_MAX_RESPONSE_BYTES`) |
@@ -877,6 +919,7 @@ Different session ids, or different node ids, run concurrently.
 | `too_many_streams` | The per-connection, total, or per-node concurrent-stream limit was reached |
 | `rate_limited` | The node exceeded `HERMES_IROH_MAX_PROMPTS_PER_MINUTE`; no turn starts |
 | `response_too_large` | The assistant response exceeded `HERMES_IROH_MAX_RESPONSE_BYTES`; forwarding stopped after one terminal error |
+| `model_catalog_unavailable` | The model catalog accessors are missing, returned nothing, or raised; prompts and sessions are unaffected |
 
 ### Client/server compatibility
 

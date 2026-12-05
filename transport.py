@@ -1152,7 +1152,94 @@ def clean_command_catalog(entries: Any) -> list[dict]:
     return catalog
 
 
-def parse_hello(raw: bytes, *, blobs_out: bool = False) -> dict:
+def clean_model_provider(entry: Any) -> Optional[dict]:
+    """One bounded provider row, or None when a required field is malformed."""
+    if not isinstance(entry, dict):
+        return None
+    slug = entry.get("slug")
+    if not isinstance(slug, str) or not slug or len(slug) > MAX_MODEL_PROVIDER_SLUG:
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or len(name) > MAX_MODEL_PROVIDER_NAME:
+        return None
+    models = entry.get("models")
+    if not isinstance(models, (list, tuple)):
+        return None
+    total_models = entry.get("total_models")
+    if (
+        type(total_models) is not int
+        or not 0 <= total_models <= MAX_MODEL_TOTAL
+    ):
+        return None
+    is_current = entry.get("is_current")
+    if not isinstance(is_current, bool):
+        return None
+    return {
+        "slug": slug,
+        "name": name,
+        "models": [
+            model
+            for model in models
+            if isinstance(model, str) and 0 < len(model) <= MAX_MODEL_ID
+        ],
+        "total_models": total_models,
+        "is_current": is_current,
+    }
+
+
+def clean_model_catalog(catalog: Any) -> Optional[dict]:
+    """Bounded `models` frame, or None when the catalog source is unavailable."""
+    if not isinstance(catalog, dict):
+        return None
+    rows = catalog.get("providers")
+    if not isinstance(rows, (list, tuple)):
+        return None
+    current_model = catalog.get("current_model")
+    current_provider = catalog.get("current_provider")
+    current_model = (
+        current_model[:MAX_MODEL_CURRENT] if isinstance(current_model, str) else ""
+    )
+    current_provider = (
+        current_provider[:MAX_MODEL_CURRENT]
+        if isinstance(current_provider, str)
+        else ""
+    )
+
+    providers: list[dict] = []
+    remaining = MAX_MODEL_IDS
+    for entry in rows:
+        if len(providers) >= MAX_MODEL_PROVIDERS or remaining <= 0:
+            break
+        cleaned = clean_model_provider(entry)
+        if cleaned is None:
+            continue
+        cleaned["models"] = cleaned["models"][:MAX_MODELS_PER_PROVIDER][:remaining]
+        remaining -= len(cleaned["models"])
+        providers.append(cleaned)
+
+    frame = {
+        "type": "models",
+        "providers": providers,
+        "current_model": current_model,
+        "current_provider": current_provider,
+    }
+    while True:
+        try:
+            encoded = encode_frame(frame)
+        except (TypeError, ValueError):
+            return None
+        if len(encoded) <= MAX_MODEL_CATALOG_BYTES:
+            return frame
+        if not providers:
+            return None
+        # One provider cannot exceed the line cap (500 model ids × 256 chars),
+        # so dropping providers from the tail always converges.
+        providers.pop()
+
+
+def parse_hello(
+    raw: bytes, *, blobs_out: bool = False, models: bool = False
+) -> dict:
     if len(raw) > MAX_PROMPT_BYTES:
         raise PromptError(ERR_PROMPT_TOO_LARGE, "hello exceeds the size limit")
     try:
@@ -1176,6 +1263,8 @@ def parse_hello(raw: bytes, *, blobs_out: bool = False) -> dict:
     # `blobs-out` advertised exactly when a healthy sidecar backs it.
     if blobs_out:
         features.append(BLOBS_OUT_FEATURE)
+    if models:
+        features.append(MODEL_CATALOG_FEATURE)
     return {
         "type": "hello",
         "protocol": HELLO_PROTOCOL,
@@ -1287,6 +1376,53 @@ def _parse_attachments(value: Any) -> tuple[Attachment, ...]:
     return tuple(attachments)
 
 
+def _parse_session_id(payload: dict) -> str:
+    session_id = payload.get("session_id", DEFAULT_SESSION_ID)
+    if session_id is None:
+        session_id = DEFAULT_SESSION_ID
+    if not isinstance(session_id, str):
+        raise PromptError(ERR_INVALID_PROMPT, "session_id must be a string")
+    if not session_id.strip():
+        return DEFAULT_SESSION_ID
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        raise PromptError(
+            ERR_INVALID_PROMPT,
+            "session_id must match ^(?!.*\\.\\.)[A-Za-z0-9_.-]{1,128}$",
+        )
+    return session_id
+
+
+def parse_models_request(raw: bytes) -> Optional[str]:
+    """Session id for a `models` request, or None when the frame is not one."""
+    if len(raw) > MAX_PROMPT_BYTES:
+        raise PromptError(
+            ERR_PROMPT_TOO_LARGE, "models request exceeds the size limit"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PromptError(
+            ERR_INVALID_PROMPT, "models request is not valid UTF-8"
+        ) from exc
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        raise PromptError(
+            ERR_INVALID_PROMPT, "models request is not valid JSON"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise PromptError(
+            ERR_INVALID_PROMPT, "models request must be a JSON object"
+        )
+    if payload.get("type") != "models":
+        return None
+    return _parse_session_id(payload)
+
+
 def parse_prompt(raw: bytes) -> Prompt:
     if len(raw) > MAX_PROMPT_BYTES:
         raise PromptError(ERR_PROMPT_TOO_LARGE, "prompt exceeds the size limit")
@@ -1317,19 +1453,11 @@ def parse_prompt(raw: bytes) -> Prompt:
             ERR_INVALID_PROMPT,
             "prompt text must be a string and non-empty without attachments",
         )
-    session_id = payload.get("session_id", DEFAULT_SESSION_ID)
-    if session_id is None:
-        session_id = DEFAULT_SESSION_ID
-    if not isinstance(session_id, str):
-        raise PromptError(ERR_INVALID_PROMPT, "session_id must be a string")
-    if not session_id.strip():
-        session_id = DEFAULT_SESSION_ID
-    elif not _SESSION_ID_RE.fullmatch(session_id):
-        raise PromptError(
-            ERR_INVALID_PROMPT,
-            "session_id must match ^(?!.*\\.\\.)[A-Za-z0-9_.-]{1,128}$",
-        )
-    return Prompt(session_id=session_id, text=body, attachments=attachments)
+    return Prompt(
+        session_id=_parse_session_id(payload),
+        text=body,
+        attachments=attachments,
+    )
 
 
 class LineReader:
@@ -1948,6 +2076,11 @@ class ChannelServer:
         # Called only for a hello that opts in with `"commands":true`; returns
         # registry-shaped entries. The transport bounds and trims them.
         self.command_catalog_provider: Optional[Callable[[], Any]] = None
+        # Called with (node_id, session_id) for a `models` request; returns
+        # provider rows plus current model/provider. Absent hides the feature.
+        self.model_catalog_provider: Optional[
+            Callable[[str, str], Awaitable[Any]]
+        ] = None
         self.bind_addr = bind_addr
         self.preset = preset
         self.turn_timeout = turn_timeout
@@ -2378,6 +2511,28 @@ class ChannelServer:
             return False
         return True
 
+    async def _serve_model_catalog(
+        self, send: Any, remote_id: str, session_id: str
+    ) -> None:
+        provider = self.model_catalog_provider
+        catalog: Any = None
+        if provider is not None:
+            try:
+                catalog = await provider(remote_id, session_id)
+            except Exception as exc:
+                logger.debug(
+                    "iroh model catalog provider failed: %s", type(exc).__name__
+                )
+        frame = clean_model_catalog(catalog)
+        if frame is None:
+            await self._send_error(send, ERR_MODEL_CATALOG_UNAVAILABLE)
+            return
+        try:
+            await send.write_all(encode_frame(frame))
+            await send.finish()
+        except Exception:
+            pass
+
     async def _serve_stream(self, bi_stream: Any, remote_id: str) -> None:
         send = bi_stream.send()
         if not self._authorize_stream(remote_id):
@@ -2396,7 +2551,11 @@ class ChannelServer:
         prompt_received_at = asyncio.get_running_loop().time()
         try:
             blobs_out = self._blobs_out_available()
-            hello = parse_hello(raw, blobs_out=blobs_out)
+            hello = parse_hello(
+                raw,
+                blobs_out=blobs_out,
+                models=self.model_catalog_provider is not None,
+            )
         except PromptError as exc:
             if exc.code != ERR_INVALID_PROMPT:
                 await self._send_error(send, exc.code)
@@ -2415,6 +2574,14 @@ class ChannelServer:
                 await send.finish()
             except Exception:
                 pass
+            return
+        try:
+            model_session_id = parse_models_request(raw)
+        except PromptError as exc:
+            await self._send_error(send, exc.code)
+            return
+        if model_session_id is not None:
+            await self._serve_model_catalog(send, remote_id, model_session_id)
             return
         try:
             prompt = parse_prompt(raw)
