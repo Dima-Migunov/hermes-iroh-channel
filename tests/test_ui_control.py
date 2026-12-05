@@ -140,6 +140,10 @@ def test_parse_ui_response_malformed_returns_none(payload):
     assert transport.parse_ui_response(payload) is None
 
 
+def test_prompt_heartbeat_is_an_ignored_control_frame():
+    assert transport.parse_ui_response(b'{"type":"ping"}\n') is None
+
+
 def test_parse_ui_response_oversized_returns_none():
     raw = _encode(
         {
