@@ -10,7 +10,7 @@ provides_tools:
   - serve_files
 provides_hooks:
   - pre_tool_call
-version: 3.4.2
+version: 3.5.0
 # Matching paired app release (protocol 3, ALPN iroh-channel/2):
 matching_app: hermes-iroh-app@0.17.0
 description: >
