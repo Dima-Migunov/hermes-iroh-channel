@@ -1773,6 +1773,90 @@ def build_model_catalog_provider(adapter: Any) -> Optional[Callable[..., Any]]:
     return read_catalog
 
 
+def _session_write_guarded() -> Any:
+    """Hermes' live-turn delete guard, or None on an older gateway."""
+    try:
+        from persistence.core.errors import SessionWriteGuarded
+    except Exception:
+        return None
+    return SessionWriteGuarded
+
+
+def _session_row_absent(persistence: Any, session_id: str) -> bool:
+    """True only when the store confirms no row remains for *session_id*."""
+    try:
+        return persistence.sessions.get(session_id) is None
+    except Exception:
+        return False
+
+
+def build_session_delete_handler(adapter: Any) -> Optional[Callable[..., Any]]:
+    """Delete the Hermes session mapped to a node id + client session id.
+
+    Mirrors ``DELETE /api/sessions/{id}``: the persistence helper removes the
+    row, lineage, retired media, and transcript, then the routing map drops the
+    id so a later message cannot resurrect it (#42422).
+    """
+    key_accessor = getattr(adapter, "_source_session_key", None)
+    store = getattr(adapter, "_session_store", None)
+    if (
+        not callable(key_accessor)
+        or not callable(getattr(adapter, "build_source", None))
+        or not callable(getattr(store, "peek_session_id", None))
+        or not callable(getattr(store, "remove_by_session_id", None))
+        # Resolves the owning profile from the routing key, whatever scope is
+        # active; the ambient `persistence` property would pick the wrong one.
+        or not callable(getattr(store, "_persistence_for_key", None))
+    ):
+        return None
+    try:
+        from gateway.platforms.api_server_store import delete_session
+    except Exception:
+        return None
+
+    async def delete(node_id: str, session_id: str) -> bool:
+        def remove() -> bool:
+            routing = getattr(adapter, "_session_store", None)
+            source = _stream_source_for(
+                adapter, node_id, transport.make_chat_id(node_id, session_id)
+            )
+            key = key_accessor(source)
+            hermes_session_id = routing.peek_session_id(key)
+            if not isinstance(hermes_session_id, str) or not hermes_session_id:
+                return False
+            persistence = routing._persistence_for_key(key)
+            if persistence is None:
+                raise RuntimeError("session persistence unavailable")
+            try:
+                removed = delete_session(
+                    persistence,
+                    hermes_session_id,
+                    persistence.scope.profile_dir / "sessions",
+                )
+            except Exception:
+                # A post-delete step (hook, media, transcript) may fail after the
+                # row is gone; a surviving route would recreate it on the next
+                # prompt (#42422).
+                if _session_row_absent(persistence, hermes_session_id):
+                    routing.remove_by_session_id(hermes_session_id)
+                raise
+            # False means the row was already absent; drop that stale route too.
+            routing.remove_by_session_id(hermes_session_id)
+            return bool(removed)
+
+        try:
+            return await asyncio.to_thread(remove)
+        except Exception as exc:
+            guarded = _session_write_guarded()
+            if guarded is not None and isinstance(exc, guarded):
+                raise transport.PromptError(
+                    transport.ERR_SESSION_BUSY
+                ) from exc
+            raise
+
+    return delete
+
+
 def _turn_agent(state: Any) -> Any:
     turn = _read_field(state, "turn")
     agent = _read_field(turn, "agent")
@@ -2877,6 +2961,9 @@ def build_adapter_class(
             model_catalog_provider = build_model_catalog_provider(self)
             if model_catalog_provider is not None:
                 server.model_catalog_provider = model_catalog_provider
+            session_delete_handler = build_session_delete_handler(self)
+            if session_delete_handler is not None:
+                server.session_delete_handler = session_delete_handler
             self._mark_connected()
             return True
 

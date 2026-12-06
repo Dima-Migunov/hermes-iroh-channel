@@ -476,6 +476,13 @@ extra `models` feature:
 {"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","models"]}
 ```
 
+When the gateway exposes its session routing map and persistence deletion path,
+the server also lists `session-delete`:
+
+```json
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","session-delete"]}
+```
+
 ### Model catalog
 
 A client that sees `models` may request the active session's provider catalog on
@@ -505,6 +512,34 @@ If the accessors are missing, return nothing, or raise, the server replies
 stream. A failed catalog read does not affect prompts, sessions, or other
 streams.
 
+### Session deletion
+
+A client that sees `session-delete` may ask the agent to delete the Hermes
+conversation behind the authenticated node id and a session id, on a fresh
+stream:
+
+```json
+{"type":"delete_session","session_id":"conv-1"}
+```
+
+`session_id` is required and follows the prompt rules; a missing, blank, or
+invalid value yields `invalid_prompt`. The server answers with one line and
+finishes the stream:
+
+```json
+{"type":"delete_session","session_id":"conv-1","deleted":true}
+```
+
+`deleted` is `true` when Hermes removed the session with its transcript, routing
+entries, and retired media, and `false` when no Hermes session exists for the
+pair. `false` is a normal answer, so repeating a deletion is safe. The request
+creates no session, consumes no prompt rate-limit slot, and invokes no agent. A
+session with an in-flight turn is refused with `session_busy` and left intact;
+an unclassified failure answers `internal_error` without details.
+
+A server that does not advertise `session-delete` answers a manual request with
+`session_delete_unavailable` and is otherwise unaffected.
+
 The hello stream creates no conversation, emits no `start`, and invokes no agent.
 Do not reuse it for a prompt. Open a separate stream for the actual turn. Legacy
 text-only clients need no hello.
@@ -529,10 +564,12 @@ for forward compatibility.
 | Type | Direction | Fields |
 | --- | --- | --- |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`; optional `commands`: `true` requests the bounded command catalog |
-| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available, plus `models` when the model catalog is available; plus a bounded `commands` array when the request asked for it |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available, plus `models` when the model catalog is available, plus `session-delete` when the gateway session-deletion path is available; plus a bounded `commands` array when the request asked for it |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; `blobs-out` opts in to `file_ref`) |
 | `models` | client → server | `type`: `"models"`, `session_id`: optional string (same rules as a prompt) |
 | `models` | server → client | `type`: `"models"`, `providers`: array of provider rows, `current_model`: string, `current_provider`: string; one line capped at 1 MiB |
+| `delete_session` | client → server | `type`: `"delete_session"`, `session_id`: required string (same rules as a prompt) |
+| `delete_session` | server → client | `type`: `"delete_session"`, `session_id`: the requested id, `deleted`: boolean; one line |
 | `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
 | `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
@@ -926,7 +963,7 @@ Different session ids, or different node ids, run concurrently.
 | `invalid_attachment` | Malformed attachment metadata or chunks, non-canonical base64, unknown or duplicate-complete ids before the set completes, missing files, size mismatch, a non-`attachment` frame before completion, or EOF before completion. Extra `attachment` frames after completion are ignored, not errors |
 | `attachment_too_large` | More than 10 attachments, a declared file above 10 MiB, or a declared total above 25 MiB |
 | `attachment_rejected` | Transport validation succeeded, but Hermes refused to stage the media or media caching failed; no partial media event or `done` is sent |
-| `prompt_too_large` | A hello, prompt, or attachment line exceeded 64 KiB |
+| `prompt_too_large` | A hello, prompt, `delete_session`, or attachment line exceeded 64 KiB |
 | `session_busy` | Another prompt or attachment upload is already in flight for this node id and session id |
 | `timeout` | The prompt did not arrive within 30 s, an attachment upload exceeded its total or idle deadline, or the turn produced no terminal frame within the turn timeout |
 | `unauthorized` | The node's allowlist entry was removed before the stream started; no prompt is read and no Hermes event is created |
@@ -935,6 +972,7 @@ Different session ids, or different node ids, run concurrently.
 | `rate_limited` | The node exceeded `HERMES_IROH_MAX_PROMPTS_PER_MINUTE`; no turn starts |
 | `response_too_large` | The assistant response exceeded `HERMES_IROH_MAX_RESPONSE_BYTES`; forwarding stopped after one terminal error |
 | `model_catalog_unavailable` | The model catalog accessors are missing, returned nothing, or raised; prompts and sessions are unaffected |
+| `session_delete_unavailable` | The gateway session-deletion path is missing; nothing was deleted and prompts are unaffected |
 
 ### Client/server compatibility
 
@@ -955,6 +993,10 @@ A protocol-3 client must not interpret `unauthorized`, `rate_limited`,
 `timeout`, or a transport failure as a version mismatch. See
 [Rollout and rollback](#rollout-and-rollback).
 
+The `models`, `session-delete`, and `commands` hello capabilities are additive:
+a client requests each only when the server advertises it, and a server that
+predates one simply never advertises it.
+
 ### Rollout and rollback
 
 1. Release the protocol-3 plugin and the matching app build as a versioned pair.
@@ -962,6 +1004,10 @@ A protocol-3 client must not interpret `unauthorized`, `rate_limited`,
    unpaired peer before a prompt is read.
 3. Confirm the protocol-3 hello advertises `attachments`, `generative-ui`, and
    `ui-control` before enabling UI tools for users.
+4. `session-delete` is additive: deploy the plugin first so its hello advertises
+   the feature, then the app, which requests deletion only when it is present.
+   Rolling the plugin back makes the feature disappear and the app keeps
+   local-only deletion.
 
 Rollback means downgrading both sides to the previous paired release. There is
 no protocol-3 mixed-version compatibility and no data migration: new history

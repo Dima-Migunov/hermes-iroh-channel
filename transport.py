@@ -65,6 +65,8 @@ COMMAND_ARGUMENT_MODES = frozenset({"options", "text", "mixed"})
 # Model catalog bounds: one `models` response gets its own larger line cap and
 # keeps provider/model order while trimming excess from the tail.
 MODEL_CATALOG_FEATURE = "models"
+# Server-advertised capability for the dedicated-stream `delete_session` frame.
+SESSION_DELETE_FEATURE = "session-delete"
 MAX_MODEL_PROVIDERS = 100
 MAX_MODELS_PER_PROVIDER = 500
 MAX_MODEL_IDS = 5000
@@ -110,6 +112,7 @@ ERR_INVALID_ATTACHMENT = "invalid_attachment"
 ERR_ATTACHMENT_TOO_LARGE = "attachment_too_large"
 ERR_ATTACHMENT_REJECTED = "attachment_rejected"
 ERR_MODEL_CATALOG_UNAVAILABLE = "model_catalog_unavailable"
+ERR_SESSION_DELETE_UNAVAILABLE = "session_delete_unavailable"
 
 ERROR_VALUES = frozenset(
     {
@@ -126,6 +129,7 @@ ERROR_VALUES = frozenset(
         ERR_ATTACHMENT_TOO_LARGE,
         ERR_ATTACHMENT_REJECTED,
         ERR_MODEL_CATALOG_UNAVAILABLE,
+        ERR_SESSION_DELETE_UNAVAILABLE,
     }
 )
 
@@ -1239,7 +1243,11 @@ def clean_model_catalog(catalog: Any) -> Optional[dict]:
 
 
 def parse_hello(
-    raw: bytes, *, blobs_out: bool = False, models: bool = False
+    raw: bytes,
+    *,
+    blobs_out: bool = False,
+    models: bool = False,
+    session_delete: bool = False,
 ) -> dict:
     if len(raw) > MAX_PROMPT_BYTES:
         raise PromptError(ERR_PROMPT_TOO_LARGE, "hello exceeds the size limit")
@@ -1266,6 +1274,8 @@ def parse_hello(
         features.append(BLOBS_OUT_FEATURE)
     if models:
         features.append(MODEL_CATALOG_FEATURE)
+    if session_delete:
+        features.append(SESSION_DELETE_FEATURE)
     return {
         "type": "hello",
         "protocol": HELLO_PROTOCOL,
@@ -1422,6 +1432,49 @@ def parse_models_request(raw: bytes) -> Optional[str]:
     if payload.get("type") != "models":
         return None
     return _parse_session_id(payload)
+
+
+def parse_delete_request(raw: bytes) -> Optional[str]:
+    """Session id for a `delete_session` request, or None when not one.
+
+    Unlike a prompt or `models`, the session id is required: there is no
+    default conversation to delete.
+    """
+    if len(raw) > MAX_PROMPT_BYTES:
+        raise PromptError(
+            ERR_PROMPT_TOO_LARGE, "delete session request exceeds the size limit"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PromptError(
+            ERR_INVALID_PROMPT, "delete session request is not valid UTF-8"
+        ) from exc
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        raise PromptError(
+            ERR_INVALID_PROMPT, "delete session request is not valid JSON"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise PromptError(
+            ERR_INVALID_PROMPT, "delete session request must be a JSON object"
+        )
+    if payload.get("type") != "delete_session":
+        return None
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(
+        session_id
+    ):
+        raise PromptError(
+            ERR_INVALID_PROMPT,
+            "session_id must match ^(?!.*\\.\\.)[A-Za-z0-9_.-]{1,128}$",
+        )
+    return session_id
 
 
 def parse_prompt(raw: bytes) -> Prompt:
@@ -2062,6 +2115,12 @@ class ChannelServer:
         self.model_catalog_provider: Optional[
             Callable[[str, str], Awaitable[Any]]
         ] = None
+        # Called with (node_id, session_id) for a `delete_session` request;
+        # returns True when a Hermes session was removed. Absent hides the
+        # feature and answers `session_delete_unavailable`.
+        self.session_delete_handler: Optional[
+            Callable[[str, str], Awaitable[bool]]
+        ] = None
         self.bind_addr = bind_addr
         self.preset = preset
         self.turn_timeout = turn_timeout
@@ -2529,6 +2588,43 @@ class ChannelServer:
         except Exception:
             pass
 
+    async def _serve_session_delete(
+        self, send: Any, remote_id: str, session_id: str
+    ) -> None:
+        handler = self.session_delete_handler
+        if handler is None:
+            await self._send_error(send, ERR_SESSION_DELETE_UNAVAILABLE)
+            return
+        chat_id = make_chat_id(remote_id, session_id)
+        existing = self._sessions.get(chat_id)
+        if (
+            existing is not None and not existing.terminal
+        ) or chat_id in self._upload_reservations:
+            await self._send_error(send, ERR_SESSION_BUSY)
+            return
+        deleted = False
+        try:
+            deleted = bool(await handler(remote_id, session_id))
+        except PromptError as exc:
+            await self._send_error(send, exc.code)
+            return
+        except Exception as exc:
+            logger.debug(
+                "iroh session deletion failed: %s", type(exc).__name__
+            )
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        frame = {
+            "type": "delete_session",
+            "session_id": session_id,
+            "deleted": deleted,
+        }
+        try:
+            await send.write_all(encode_frame(frame))
+            await send.finish()
+        except Exception:
+            pass
+
     async def _serve_stream(
         self, bi_stream: Any, remote_id: str, connection_state: Any = None
     ) -> None:
@@ -2553,6 +2649,7 @@ class ChannelServer:
                 raw,
                 blobs_out=blobs_out,
                 models=self.model_catalog_provider is not None,
+                session_delete=self.session_delete_handler is not None,
             )
         except PromptError as exc:
             if exc.code != ERR_INVALID_PROMPT:
@@ -2586,6 +2683,14 @@ class ChannelServer:
             return
         if model_session_id is not None:
             await self._serve_model_catalog(send, remote_id, model_session_id)
+            return
+        try:
+            delete_session_id = parse_delete_request(raw)
+        except PromptError as exc:
+            await self._send_error(send, exc.code)
+            return
+        if delete_session_id is not None:
+            await self._serve_session_delete(send, remote_id, delete_session_id)
             return
         try:
             prompt = parse_prompt(raw)

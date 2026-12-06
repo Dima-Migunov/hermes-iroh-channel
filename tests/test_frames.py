@@ -137,6 +137,7 @@ def test_alpn_and_hello_constants_are_stable():
         "ui-control",
     )
     assert transport.MODEL_CATALOG_FEATURE == "models"
+    assert transport.SESSION_DELETE_FEATURE == "session-delete"
     assert transport.MAX_MODEL_PROVIDERS == 100
     assert transport.MAX_MODELS_PER_PROVIDER == 500
     assert transport.MAX_MODEL_IDS == 5000
@@ -207,6 +208,10 @@ def test_error_constants_are_stable():
     assert (
         transport.ERR_MODEL_CATALOG_UNAVAILABLE == "model_catalog_unavailable"
     )
+    assert (
+        transport.ERR_SESSION_DELETE_UNAVAILABLE
+        == "session_delete_unavailable"
+    )
     assert transport.ERROR_VALUES == frozenset(
         {
             "invalid_prompt",
@@ -222,6 +227,7 @@ def test_error_constants_are_stable():
             "attachment_too_large",
             "attachment_rejected",
             "model_catalog_unavailable",
+            "session_delete_unavailable",
         }
     )
 

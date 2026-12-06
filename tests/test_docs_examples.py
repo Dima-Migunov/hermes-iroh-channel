@@ -71,6 +71,7 @@ def test_documented_hello_examples_match_the_codec():
         '{"type":"hello","protocol":3,"commands":true}',
         '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
         '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","models"]}',
+        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","session-delete"]}',
     ]
     response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
     assert json.loads(lines[1]) == response == {
@@ -96,6 +97,24 @@ def test_documented_hello_examples_match_the_codec():
     assert json.loads(lines[4]) == transport.parse_hello(
         lines[0].encode("utf-8") + b"\n", models=True
     )
+    assert json.loads(lines[5]) == transport.parse_hello(
+        lines[0].encode("utf-8") + b"\n", session_delete=True
+    )
+
+
+def test_documented_session_deletion_examples_match_the_codec():
+    lines = json_lines(section(readme_text(), "### Session deletion"))
+
+    assert len(lines) == 2
+    assert (
+        transport.parse_delete_request(lines[0].encode("utf-8") + b"\n")
+        == "conv-1"
+    )
+    assert json.loads(lines[1]) == {
+        "type": "delete_session",
+        "session_id": "conv-1",
+        "deleted": True,
+    }
 
 
 def test_documented_model_catalog_examples_match_the_codec():
