@@ -307,6 +307,56 @@ def validate_serve_files_args(args: Any) -> tuple[list[str], Optional[str]]:
     return cleaned, caption
 
 
+def _resolved_path(value: Any) -> Optional[Path]:
+    if value is None:
+        return None
+    try:
+        path = Path(value).expanduser()
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return path.resolve()
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _protected_state_paths(
+    service: Any, config: BlobsdConfig
+) -> Optional[list[Path]]:
+    """Configured plugin state that must never be served through `files_dir`.
+
+    None means a configured path could not be resolved; serving fails closed.
+    """
+    candidates: list[Any] = []
+    for name in ("key_store", "allowlist"):
+        candidates.append(getattr(getattr(service, name, None), "path", None))
+    candidates.append(getattr(getattr(service, "blobsd_manager", None), "managed_dir", None))
+    candidates.append(getattr(getattr(service, "blobsd_config", None), "socket_path", None))
+    candidates.append(getattr(config, "socket_path", None))
+    protected: list[Path] = []
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        resolved = _resolved_path(candidate)
+        if resolved is None:
+            return None
+        protected.append(resolved)
+    return protected
+
+
+def _is_protected_state(path: Path, protected: list[Path]) -> bool:
+    for entry in protected:
+        if path == entry or entry in path.parents:
+            return True
+        try:
+            if os.path.samefile(path, entry):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def _session_id(kwargs: dict) -> str:
     for key in ("session_id", "conversation_id", "chat_id"):
         value = kwargs.get(key)
@@ -367,7 +417,11 @@ async def serve_files(service: Any, args: Any, kwargs: dict, config: BlobsdConfi
     except OSError:
         return _failure("served root unavailable")
 
-    # Validate everything first; no frames on any failure (atomic per call).
+    # Validate every path and prefetch every ticket first. Emission failures
+    # below are partial by nature: already-written file_ref frames stay.
+    protected = _protected_state_paths(service, config)
+    if protected is None:
+        return _failure("file serving unavailable")
     planned = []
     for relpath in paths:
         name = display_basename(relpath)
@@ -375,6 +429,8 @@ async def serve_files(service: Any, args: Any, kwargs: dict, config: BlobsdConfi
             resolved = validate_served_path(root, relpath, max_bytes=_max_file_bytes())
         except BlobsdError as exc:
             return _failure(str(exc), name)
+        if _is_protected_state(resolved, protected):
+            return _failure("plugin state cannot be served", name)
         try:
             size_probe = resolved.stat().st_size
         except OSError:
@@ -409,13 +465,23 @@ async def serve_files(service: Any, args: Any, kwargs: dict, config: BlobsdConfi
             "state": "offered",
         })
 
-    for emission in emissions:
+    emitted: list[dict[str, Any]] = []
+    for index, emission in enumerate(emissions):
         try:
             ok = await session.emit_file_ref(**emission)
         except Exception:
             ok = False
         if not ok:
-            return _failure("could not deliver file reference", emission["name"])
+            result: dict[str, Any] = {
+                "ok": False,
+                "error": "could not deliver file reference",
+                "name": emission["name"],
+            }
+            if emitted:
+                result["files"] = emitted
+                result["offered"] = len(emitted)
+            return json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+        emitted.append(entries[index])
 
     result: dict[str, Any] = {
         "ok": True,

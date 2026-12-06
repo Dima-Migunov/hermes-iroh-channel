@@ -80,6 +80,8 @@ async def test_real_blobsd_managed_start_ticket_trust_and_restart(tmp_path):
 
         info = await blobsd.ping(socket_path)
         assert info["alpn"] == blobsd.BLOBS_ALPN_EXPECTED
+        assert socket_path.stat().st_mode & 0o777 == 0o600
+        assert socket_path.parent.stat().st_mode & 0o777 == 0o700
         assert manager.trusts_node(info["node_id"])
         trust = (tmp_path / "state" / "blobsd" / "blobsd.trust").read_text(
             encoding="utf-8"
@@ -103,3 +105,34 @@ async def test_real_blobsd_managed_start_ticket_trust_and_restart(tmp_path):
     assert manager._child is None
     assert not (tmp_path / "state" / "blobsd" / "blobsd.managed.json").exists()
     assert not socket_path.exists()
+
+
+async def test_real_blobsd_refuses_group_writable_socket_parent(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.txt").write_text("hello", encoding="utf-8")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o775)
+    socket_path = shared / "blobsd.sock"
+    process = await asyncio.create_subprocess_exec(
+        str(BINARY),
+        "--root",
+        str(root),
+        "--key",
+        str(tmp_path / "files.key"),
+        "--socket",
+        str(socket_path),
+        "--store",
+        str(tmp_path / "store"),
+        "--allowlist",
+        str(tmp_path / "allowlist.json"),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(process.communicate(), timeout=20)
+
+    assert process.returncode != 0
+    assert b"group" in stderr.lower() or b"private" in stderr.lower()
+    assert not socket_path.exists()
+    assert shared.stat().st_mode & 0o777 == 0o775

@@ -19,8 +19,9 @@ use iroh_blobs::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use blobsd::{
-    blobs_alpn, canonical_root, control, ensure_loopback, load_or_create_key, resolve_under_root,
-    Allowlist, AllowlistBlobs, PathError, SOCKET_MODE, VERSION,
+    blobs_alpn, canonical_root, control, ensure_loopback, ensure_socket_parent,
+    load_or_create_key, resolve_under_root, Allowlist, AllowlistBlobs, PathError, SOCKET_MODE,
+    VERSION,
 };
 
 const USAGE: &str = "\
@@ -124,8 +125,7 @@ async fn main() -> Result<()> {
     let socket_path = cfg.socket_path.clone();
     ensure_loopback(&socket_path.to_string_lossy()).map_err(|e| anyhow::anyhow!(e))?;
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent).ok();
-        restrict_dir(parent);
+        ensure_socket_parent(parent).map_err(|e| anyhow::anyhow!(e))?;
     }
     if socket_path.exists() {
         // Refuse to clobber anything that is not our stale socket.
@@ -137,7 +137,7 @@ async fn main() -> Result<()> {
     }
 
     let listener = bind_control(&socket_path).await?;
-    restrict_socket(&socket_path);
+    restrict_socket(&socket_path)?;
 
     let ctx = ControlCtx {
         node_id,
@@ -285,21 +285,11 @@ fn is_socket(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn restrict_dir(path: &Path) {
+fn restrict_socket(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))
+        .with_context(|| format!("cannot restrict control socket {}", path.display()))
 }
-
-#[cfg(unix)]
-fn restrict_socket(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE));
-}
-
-#[cfg(not(unix))]
-fn restrict_dir(_path: &Path) {}
-#[cfg(not(unix))]
-fn restrict_socket(_path: &Path) {}
 
 fn tracing_subscriber_init() {
     // Keep logs on stderr; never log tickets. We don't log secrets anywhere.

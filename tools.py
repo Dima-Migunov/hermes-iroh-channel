@@ -113,10 +113,6 @@ def _load_contract() -> Optional[dict]:
     return _contract
 
 
-def contract_available() -> bool:
-    return _load_contract() is not None
-
-
 def ui_guidance() -> str:
     contract = _load_contract()
     return "" if contract is None else contract["guidance"]
@@ -215,7 +211,8 @@ _SERVE_FILES_SCHEMA = {
         "explicitly asks to send or receive a file in the current message; "
         "finding, naming, or listing a file is not a request to send it. Paths "
         "are relative to the served root; no `..`, no absolute paths, regular "
-        "files only, symlink escapes rejected. 1-10 paths per call; optional "
+        "files only, symlink escapes rejected; plugin state paths are rejected. "
+        "1-10 paths per call; optional "
         "caption (<=2000 chars). Files are delivered as blob transfers, not "
         "inline text; use ordinary text or generative UI for directory "
         "listings. Only available when file serving is configured; results "
@@ -236,9 +233,6 @@ _SERVE_FILES_SCHEMA = {
     },
 }
 
-_serve_files_config: Any = None
-
-
 def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
     """Register `serve_files` when a served root is readable and supported.
 
@@ -246,8 +240,6 @@ def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
     platform means no tool. The sidecar may still be starting; the handler
     returns a generic retryable error until it is ready.
     """
-    global _serve_files_config
-
     register_tool = getattr(ctx, "register_tool", None)
     if not callable(register_tool):
         return False
@@ -288,10 +280,5 @@ def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
         return False
     if registration is None:
         return False
-    _serve_files_config = config
     return True
-
-
-def serve_files_registered() -> bool:
-    return _serve_files_config is not None
 

@@ -193,6 +193,23 @@ def test_reload_applies_external_edits(tmp_path):
     assert allowlist.check(NODE_A) is False
 
 
+def test_permission_fix_is_reloaded_without_restart(tmp_path):
+    import asyncio
+
+    path = tmp_path / "allowlist.json"
+    write_file(path, {"allowed_node_ids": [NODE_A]})
+    os.chmod(path, 0o664)
+    allowlist = make_allowlist(tmp_path)
+
+    assert allowlist.check(NODE_A) is False
+
+    os.chmod(path, 0o600)
+
+    assert allowlist.check(NODE_A) is True
+    asyncio.run(allowlist.add(NODE_B))
+    assert allowlist.check(NODE_B) is True
+
+
 def test_malformed_file_is_logged_without_entries(tmp_path, caplog):
     (tmp_path / "allowlist.json").write_text("{oops", encoding="utf-8")
     allowlist = make_allowlist(tmp_path)

@@ -236,6 +236,10 @@ Two update-time quirks make this necessary:
 - A fresh checkout writes `blobsd/` with mode `0775`. The manager requires `0700`
   and otherwise stays quietly `unavailable` — no child, no socket, and no new
   `blobsd ready` line — while the gateway itself looks healthy.
+- A group-writable plugin state directory (the socket parent) is refused by the
+  sidecar for privacy. Run `chmod 700 ~/.hermes/plugins/iroh-channel` or set
+  `HERMES_IROH_STATE_DIR` to a private directory; the sidecar never chmods an
+  existing parent.
 
 A pinned install (`pinned@<sha>`) is not moved by `plugins update`; install the
 desired commit explicitly with the gateway stopped:
@@ -295,6 +299,10 @@ path overrides exist: `HERMES_IROH_STATE_DIR` moves the directory, and
   world-writable. Writes fail with the path and the required ownership/mode. The
   plugin directory in a checkout is often group-writable, so local runs should set
   `HERMES_IROH_STATE_DIR` to a private directory (`chmod 700`).
+- `blobsd` also requires its control-socket parent to be private: it creates a
+  missing directory with mode `0700`, but refuses an existing group- or
+  world-writable directory and never changes its permissions. Fix it with
+  `chmod 700 <directory>` or point `HERMES_IROH_STATE_DIR` at a private directory.
 - If the file exists but is not a valid 32-byte key, startup fails and reports
   the path and the reason. The plugin never overwrites a malformed key and never
   silently changes its identity.
@@ -361,9 +369,11 @@ Behavior:
   accepts new streams again.
 - Entries are deduplicated and persisted in normalized form. The file is
   rewritten atomically with mode `0600`.
-- The file is re-read when its mtime or size changes, so manual edits and
-  `/iroh_allow` take effect without a restart. Added and removed public node ids
-  are logged at `INFO` on reload.
+- The file is re-read when its mtime, size, ctime, or mode changes, so manual
+  edits, a permission fix (`chmod 600 allowlist.json`), and `/iroh_allow` take
+  effect without a restart. If the file contributed no entries because it was
+  group-writable or symlinked, correcting the file is picked up on the next
+  check. Added and removed public node ids are logged at `INFO` on reload.
 - Additions are validated as 64-character hexadecimal Iroh node ids (and through
   `EndpointId.from_string` when `iroh` is importable). Invalid values are refused
   and the allowlist is unchanged.
@@ -573,7 +583,9 @@ The client sends exactly one prompt per stream, as the first line:
   line. For an attachment prompt, only `attachment` chunk objects may follow
   until the complete declared set has arrived. After that complete request the
   stream is a response channel; the client may send correlated `ui_response`
-  control frames while the server streams the turn.
+  control frames while the server streams the turn. Unknown frames are ignored,
+  and an `attachment` frame received after completion is ignored rather than
+  reported as an error.
 
 The server waits 30 seconds for the prompt line, then fails the stream with
 `timeout`.
@@ -620,10 +632,13 @@ Chunk rules:
 - Chunks for different ids may be interleaved. The server concatenates decoded
   bytes per id in arrival order and accepts a file only at exactly its declared
   size. The resulting files retain declaration order for Hermes media staging.
-- Unknown ids, a chunk for an already-complete file, excess bytes, missing files,
-  too few bytes, a non-`attachment` frame after the prompt, or EOF before every
-  file is complete receive `invalid_attachment` when a response can still be
-  written. No partial upload reaches the agent.
+- Unknown ids before the set completes, a chunk for an already-complete file
+  before the set completes, excess bytes, missing files, too few bytes, a
+  non-`attachment` frame before completion, or EOF before every file is complete
+  receive `invalid_attachment`
+  when a response can still be written. No partial upload reaches the agent.
+  Once every declared file has reached its exact size, extra `attachment` frames
+  are ignored control frames and do not change the prompt.
 - Upload completion has a **120-second total deadline from receipt of the prompt
   line** and a **30-second idle deadline between chunks**. Either deadline yields
   `timeout` and discards partial bytes.
@@ -908,7 +923,7 @@ Different session ids, or different node ids, run concurrently.
 | Value | Meaning |
 | --- | --- |
 | `invalid_prompt` | Malformed JSON or object, an unsupported hello, a text-only prompt with empty or non-string `text`, a non-string `session_id`, or a `session_id` outside the accepted grammar |
-| `invalid_attachment` | Malformed attachment metadata or chunks, non-canonical base64, unknown or duplicate-complete ids, missing files, size mismatch, an unexpected frame after an attachment prompt, or EOF before completion |
+| `invalid_attachment` | Malformed attachment metadata or chunks, non-canonical base64, unknown or duplicate-complete ids before the set completes, missing files, size mismatch, a non-`attachment` frame before completion, or EOF before completion. Extra `attachment` frames after completion are ignored, not errors |
 | `attachment_too_large` | More than 10 attachments, a declared file above 10 MiB, or a declared total above 25 MiB |
 | `attachment_rejected` | Transport validation succeeded, but Hermes refused to stage the media or media caching failed; no partial media event or `done` is sent |
 | `prompt_too_large` | A hello, prompt, or attachment line exceeded 64 KiB |
@@ -927,7 +942,7 @@ ALPN `iroh-channel/2` and hello protocol `3` are a breaking pair. The server
 rejects every connection negotiated on another ALPN, so protocol-1 and
 protocol-2 clients cannot exchange application data with it. Client and plugin
 must be released and deployed together; there is no mixed-version mode. The
-matching app is `hermes-iroh-app` 0.16.1; see [Paired UI release notes](#paired-ui-release-notes).
+matching app is `hermes-iroh-app` 0.17.0; see [Paired UI release notes](#paired-ui-release-notes).
 
 | Client | Server | Behavior |
 | --- | --- | --- |
@@ -1144,9 +1159,14 @@ starting, calls return a generic retryable error; `blobs-out` is advertised
 only when the sidecar is ready. The model calls `serve_files` with `paths`
 (1-10, relative to the served root, no `..`, no absolute paths, regular files
 only, symlink escapes rejected; archive directories first) and an optional
-`caption` (<=2000 chars). The tool returns one entry per file (`name`, `mime`,
+`caption` (<=2000 chars). `files_dir` must not expose plugin state: a path
+that resolves to the node key, `allowlist.json`, the managed `blobsd/`
+key/store, or the sidecar control socket is rejected with an error and sends
+no `file_ref`. The tool returns one entry per file (`name`, `mime`,
 `size`, `offered_for_download`); it never returns tickets, file contents, or
-absolute paths. Per call: max 10 files; max file size 256 GiB
+absolute paths. If a `file_ref` emission fails after some entries were already
+sent, the error result includes `files` and `offered` for those entries instead
+of claiming none were offered. Per call: max 10 files; max file size 256 GiB
 (`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`). If no connected client on the
 session negotiated `blobs-out`, the tool returns an error and no `file_ref` is
 sent. For each file the adapter emits a `file_ref` frame between the tool
@@ -1166,8 +1186,10 @@ Config keys (platform `gateway.platforms.iroh.*`, or env
 
 - **Managed mode (default).** Only `files_dir` is required. The sidecar binary
   comes from the matching plugin release; a download failure retries five times
-  quickly, then every five minutes while the gateway runs. Checksum mismatch
-  deletes the temporary file and never executes it. `/iroh_info` reports
+  quickly, then every five minutes while the gateway runs. A permanent failure
+  (for example a checksum mismatch) deletes the temporary file, never executes
+  it, and retries no faster than the five-minute cadence; an operator restart
+  may retry immediately. `/iroh_info` reports
   `files: starting|ready|unavailable` without roots, socket paths, or tickets.
 - **Air-gapped hosts.** Set `HERMES_IROH_BLOBSD_BIN=/path/to/blobsd`; the local
   executable is still supervised. External mirrors can set
@@ -1249,9 +1271,9 @@ plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **3.0.2** (this plugin) with
+**Matching release pair:** `iroh-channel` **3.5.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
-**0.16.1**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
+**0.17.0**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
 (`ui_contract/manifest.json`, contract version 1, protocol 3) are released
 together; an unpaired peer is rejected before a prompt is read. Rollback means
 downgrading both to the previous paired release.

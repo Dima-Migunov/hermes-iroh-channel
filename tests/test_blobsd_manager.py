@@ -298,6 +298,64 @@ async def test_install_with_retries_gives_up_on_permanent_error(tmp_path):
     assert attempts == 1
 
 
+def test_ensure_private_dir_creates_intermediate_parents_private(tmp_path):
+    target = tmp_path / "state" / "blobsd"
+    previous = os.umask(0o002)
+    try:
+        blobsd_manager._ensure_private_dir(target)
+    finally:
+        os.umask(previous)
+
+    assert (tmp_path / "state").stat().st_mode & 0o777 == 0o700
+    assert target.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.asyncio
+async def test_start_failure_is_retryable(tmp_path, monkeypatch):
+    manager = make_manager(
+        tmp_path, tmp_path / "root", tmp_path / "state" / "blobsd.sock",
+        write_fake_binary(tmp_path),
+    )
+
+    async def fail(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
+
+    with pytest.raises(blobsd_manager.InstallError) as excinfo:
+        await manager._start_managed(write_fake_binary(tmp_path))
+    assert excinfo.value.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_supervisor_slow_retries_a_permanent_install_error(tmp_path, monkeypatch):
+    manager = make_manager(
+        tmp_path, tmp_path / "root", tmp_path / "state" / "blobsd.sock",
+        write_fake_binary(tmp_path),
+    )
+    manager._stop = asyncio.Event()
+    manager._fatal = False
+    attempts = []
+    delays = []
+
+    async def ensure_sidecar():
+        attempts.append(time.monotonic())
+        raise blobsd_manager.InstallError("checksum failed")
+
+    async def sleep_or_stop(delay, stop):
+        delays.append(delay)
+        stop.set()
+
+    manager._ensure_sidecar = ensure_sidecar
+    monkeypatch.setattr(blobsd_manager, "_sleep_or_stop", sleep_or_stop)
+
+    await manager._run()
+
+    assert len(attempts) == 1
+    assert delays == [blobsd_manager.SLOW_RETRY_SECONDS]
+    assert manager._status.reason == "checksum failed"
+
+
 def test_status_descriptions_never_include_paths(tmp_path):
     manager = make_manager(
         tmp_path, tmp_path / "root", tmp_path / "state" / "blobsd.sock",

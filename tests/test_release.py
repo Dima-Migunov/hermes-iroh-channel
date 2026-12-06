@@ -26,6 +26,61 @@ def test_metadata_versions_match():
     assert release.SEMVER.match(version)
 
 
+def test_paired_release_versions_match_the_manifest():
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    after_install = (ROOT / "after-install.md").read_text(encoding="utf-8")
+
+    plugin_version = re.search(r"^version:\s*(\S+)$", plugin, re.M)
+    matching_app = re.search(
+        r"^matching_app:\s*hermes-iroh-app@(\S+)$", plugin, re.M
+    )
+    assert plugin_version and matching_app
+    expected_plugin = plugin_version.group(1)
+    expected_app = matching_app.group(1)
+
+    compatibility = readme.split(
+        "### Client/server compatibility", 1
+    )[1].split("\n### ", 1)[0]
+    compatibility_app = re.search(
+        r"`hermes-iroh-app`\s+(\d+\.\d+\.\d+)", compatibility
+    )
+    assert compatibility_app, "README compatibility section names no app version"
+
+    notes = readme.split("### Paired UI release notes", 1)[1].split(
+        "\n## ", 1
+    )[0]
+    notes_plugin = re.search(
+        r"`iroh-channel`\s+\*\*(\d+\.\d+\.\d+)\*\*", notes
+    )
+    notes_app = re.search(
+        r"\[`hermes-iroh-app`\]\([^)]*\)\s+\*\*(\d+\.\d+\.\d+)\*\*", notes
+    )
+    assert notes_plugin, "README paired notes name no plugin version"
+    assert notes_app, "README paired notes name no app version"
+
+    install_pair = re.search(
+        r"`hermes-iroh-app`\s+(\d+\.\d+\.\d+)\s+paired with\s+"
+        r"`iroh-channel`\s+(\d+\.\d+\.\d+)",
+        after_install,
+    )
+    assert install_pair, "after-install names no paired release"
+
+    assert (
+        expected_plugin,
+        expected_app,
+    ) == (
+        notes_plugin.group(1),
+        notes_app.group(1),
+    ), "README paired-release notes disagree with plugin.yaml"
+    assert compatibility_app.group(1) == expected_app, (
+        "README compatibility section disagrees with plugin.yaml"
+    )
+    assert install_pair.groups() == (expected_app, expected_plugin), (
+        "after-install.md disagrees with plugin.yaml"
+    )
+
+
 def test_blobsd_release_workflow_attaches_sidecar_assets_to_plugin_release():
     workflow = (ROOT / ".github" / "workflows" / "blobsd-release.yml").read_text(
         encoding="utf-8"
@@ -171,6 +226,15 @@ def test_update_versions_rewrites_both_files(tmp_path):
         "name: iroh-channel\nversion: 1.2.3\nlabel: Iroh Channel\n",
         encoding="utf-8",
     )
+    (tmp_path / "README.md").write_text(
+        "**Matching release pair:** `iroh-channel` **1.2.3** (this plugin)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "after-install.md").write_text(
+        "Protocol-3 clients (`hermes-iroh-app` 0.17.0 paired with "
+        "`iroh-channel` 1.2.3)\n",
+        encoding="utf-8",
+    )
 
     release.update_versions(tmp_path, "2.0.0")
 
@@ -181,6 +245,34 @@ def test_update_versions_rewrites_both_files(tmp_path):
     assert "label: Iroh Channel" in (tmp_path / "plugin.yaml").read_text(
         encoding="utf-8"
     )
+    assert "`iroh-channel` **2.0.0**" in (
+        tmp_path / "README.md"
+    ).read_text(encoding="utf-8")
+    assert "`iroh-channel` 2.0.0" in (
+        tmp_path / "after-install.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_update_versions_refuses_to_leave_paired_docs_stale(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        'version = "1.2.3"\n', encoding="utf-8"
+    )
+    (tmp_path / "plugin.yaml").write_text(
+        "version: 1.2.3\n", encoding="utf-8"
+    )
+    (tmp_path / "README.md").write_text(
+        "no paired release block here\n", encoding="utf-8"
+    )
+    (tmp_path / "after-install.md").write_text(
+        "Protocol-3 clients (`hermes-iroh-app` 0.17.0 paired with "
+        "`iroh-channel` 1.2.3)\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(release.ReleaseError, match="paired plugin version"):
+        release.update_versions(tmp_path, "2.0.0")
+
+    assert release.read_versions(tmp_path) == ("1.2.3", "1.2.3")
 
 
 def test_update_versions_refuses_missing_version(tmp_path):

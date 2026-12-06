@@ -60,8 +60,9 @@ SERVE_FILES_GUIDANCE = (
     "Assistant-to-user file delivery IS supported via the `serve_files` tool when "
     "it is registered: call `serve_files` with `paths` (1-10 files per call, "
     "relative to the served root, no `..`, no absolute paths, regular files "
-    "only, symlink escapes rejected; archive a directory yourself first) and an "
-    "optional `caption` (<=2000 chars). Call it ONLY when the user explicitly "
+    "only, symlink escapes rejected; plugin state paths are rejected; archive a "
+    "directory yourself first) and an optional `caption` (<=2000 chars). Call "
+    "it ONLY when the user explicitly "
     "asks to send, download, or receive a file in the current message; finding, "
     "naming, listing, or showing a file path is NOT a request to send it. Each "
     "file is offered to the client for download; results contain no file "
@@ -594,6 +595,7 @@ class ChannelService:
         self._pending_tools: dict[str, deque] = {}
         self._pending_lock = threading.Lock()
         self._history_cache: dict[str, tuple[list, tuple, list[dict]]] = {}
+        self._ui_state_lock = threading.Lock()
         self._ui_sessions: dict[str, transport.StreamSession] = {}
         self._pending_ui: dict[tuple, PendingUICall] = {}
         self._pending_ui_lock = threading.Lock()
@@ -611,7 +613,8 @@ class ChannelService:
         cls._instance = None
 
     def release_tool_tracking(self, chat_id: str) -> None:
-        self._announced_tools.pop(chat_id, None)
+        with self._ui_state_lock:
+            self._announced_tools.pop(chat_id, None)
         self._history_cache.pop(chat_id, None)
 
     def history_tool_calls(self, chat_id: str, messages: list) -> list[dict]:
@@ -636,16 +639,18 @@ class ChannelService:
         """Return True the first time ``key`` is seen for this stream."""
         if not key:
             return False
-        announced = self._announced_tools.setdefault(chat_id, set())
-        if key in announced:
-            return False
-        if len(announced) >= TOOL_ANNOUNCED_MAX:
-            announced.clear()
-        announced.add(key)
-        return True
+        with self._ui_state_lock:
+            announced = self._announced_tools.setdefault(chat_id, set())
+            if key in announced:
+                return False
+            if len(announced) >= TOOL_ANNOUNCED_MAX:
+                announced.clear()
+            announced.add(key)
+            return True
 
     def tool_announced(self, chat_id: str, key: str) -> bool:
-        return key in self._announced_tools.get(chat_id, ())
+        with self._ui_state_lock:
+            return key in self._announced_tools.get(chat_id, ())
 
     def remember_tool_call(
         self,
@@ -802,21 +807,24 @@ class ChannelService:
         self, session: transport.StreamSession, session_id: str = ""
     ) -> None:
         """Make the active stream discoverable by its stream and Hermes ids."""
-        self._ui_sessions[session.chat_id] = session
-        if isinstance(session_id, str) and session_id:
-            self._ui_sessions[session_id] = session
+        with self._ui_state_lock:
+            self._ui_sessions[session.chat_id] = session
+            if isinstance(session_id, str) and session_id:
+                self._ui_sessions[session_id] = session
 
     def unbind_ui_session(self, session: transport.StreamSession) -> None:
-        for key, current in list(self._ui_sessions.items()):
-            if current is session:
-                self._ui_sessions.pop(key, None)
+        with self._ui_state_lock:
+            for key, current in list(self._ui_sessions.items()):
+                if current is session:
+                    self._ui_sessions.pop(key, None)
 
     def find_ui_session(
         self, session_id: str
     ) -> Optional[transport.StreamSession]:
         if not isinstance(session_id, str) or not session_id:
             return None
-        session = self._ui_sessions.get(session_id)
+        with self._ui_state_lock:
+            session = self._ui_sessions.get(session_id)
         if session is not None:
             return session
         if self.server is not None:
@@ -825,11 +833,12 @@ class ChannelService:
                 return session
         # Hermes versions that do not pass the stream id in tool context leave
         # exactly one live stream; using it is safe and avoids losing the turn.
-        live = {
-            id(candidate): candidate
-            for candidate in self._ui_sessions.values()
-            if not candidate.terminal and not candidate.cancelled
-        }
+        with self._ui_state_lock:
+            live = {
+                id(candidate): candidate
+                for candidate in self._ui_sessions.values()
+                if not candidate.terminal and not candidate.cancelled
+            }
         return next(iter(live.values())) if len(live) == 1 else None
 
     def claim_tool_call(

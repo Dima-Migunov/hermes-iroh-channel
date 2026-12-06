@@ -23,6 +23,13 @@ ENV_FILE = ROOT / ".env"
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 PYPROJECT_VERSION = re.compile(r'(?m)^version\s*=\s*"([^"]+)"\s*$')
 PLUGIN_VERSION = re.compile(r"(?m)^version\s*:\s*([^\s#]+)\s*$")
+README_PAIRED_PLUGIN = re.compile(
+    r"(\*\*Matching release pair:\*\* `iroh-channel` \*\*)(\d+\.\d+\.\d+)(\*\*)"
+)
+AFTER_INSTALL_PAIRED_PLUGIN = re.compile(
+    r"(`hermes-iroh-app`\s+\d+\.\d+\.\d+\s+paired with `iroh-channel`\s+)"
+    r"(\d+\.\d+\.\d+)"
+)
 GITHUB_REMOTE = re.compile(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 CONVENTIONAL_SUBJECT = re.compile(
     r"^(?P<type>[a-zA-Z]+)(?:\([^)]*\))?(?P<breaking>!)?: "
@@ -145,6 +152,8 @@ def ensure_metadata_in_sync() -> str:
 def update_versions(root: Path, new_version: str) -> None:
     pyproject_path = root / "pyproject.toml"
     plugin_path = root / "plugin.yaml"
+    readme_path = root / "README.md"
+    after_install_path = root / "after-install.md"
     pyproject = pyproject_path.read_text(encoding="utf-8")
     plugin = plugin_path.read_text(encoding="utf-8")
     pyproject_new, pyproject_count = PYPROJECT_VERSION.subn(
@@ -158,8 +167,31 @@ def update_versions(root: Path, new_version: str) -> None:
             "expected exactly one version field in pyproject.toml and "
             "plugin.yaml; nothing was written"
         )
+    try:
+        readme = readme_path.read_text(encoding="utf-8")
+        after_install = after_install_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ReleaseError(
+            "paired release docs unavailable "
+            f"({exc.filename or 'README.md/after-install.md'}); nothing was written"
+        ) from None
+    readme_new, readme_count = README_PAIRED_PLUGIN.subn(
+        lambda match: f"{match.group(1)}{new_version}{match.group(3)}",
+        readme,
+    )
+    install_new, install_count = AFTER_INSTALL_PAIRED_PLUGIN.subn(
+        lambda match: f"{match.group(1)}{new_version}",
+        after_install,
+    )
+    if readme_count != 1 or install_count != 1:
+        raise ReleaseError(
+            "expected exactly one paired plugin version in README.md and "
+            "after-install.md; nothing was written"
+        )
     pyproject_path.write_text(pyproject_new, encoding="utf-8")
     plugin_path.write_text(plugin_new, encoding="utf-8")
+    readme_path.write_text(readme_new, encoding="utf-8")
+    after_install_path.write_text(install_new, encoding="utf-8")
 
 
 def parse_repo_slug(remote: str) -> str:
@@ -358,7 +390,20 @@ def main(argv: list[str] | None = None) -> int:
 
     token = load_token()
     update_versions(ROOT, new_version)
-    git("add", "pyproject.toml", "plugin.yaml")
+    try:
+        run_tests()
+    except ReleaseError:
+        raise ReleaseError(
+            "post-bump tests failed; version files were updated but nothing "
+            "was committed or tagged"
+        ) from None
+    git(
+        "add",
+        "pyproject.toml",
+        "plugin.yaml",
+        "README.md",
+        "after-install.md",
+    )
     git("commit", "-m", f"chore: release {tag}")
     git("tag", "-a", tag, "-m", tag)
     print(f"pushing main and {tag}...")

@@ -283,7 +283,18 @@ def _ensure_private_dir(path: Path) -> None:
                 raise InstallError("state directory is not private")
             return
     try:
-        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        missing = []
+        current = path
+        while not current.exists():
+            missing.append(current)
+            parent = current.parent
+            if parent == current:
+                raise OSError("no existing parent")
+            current = parent
+        # Create each missing level with 0700; `parents=True` would leave
+        # intermediate directories at the process umask (commonly 0755/0775).
+        for directory in reversed(missing):
+            os.mkdir(directory, 0o700)
         if hasattr(os, "chmod"):
             os.chmod(path, 0o700)
     except OSError as exc:
@@ -570,6 +581,7 @@ class BlobsdManager:
     async def _run(self) -> None:
         backoff = 1.0
         while self._stop is not None and not self._stop.is_set() and not self._fatal:
+            permanent = False
             try:
                 await self._ensure_sidecar()
             except asyncio.CancelledError:
@@ -582,6 +594,7 @@ class BlobsdManager:
                 )
                 self._fatal = True
             except InstallError as exc:
+                permanent = not exc.retryable
                 self._status = BlobsdStatus(
                     state="unavailable",
                     mode="managed",
@@ -598,12 +611,16 @@ class BlobsdManager:
                 )
             if self._stop is None or self._stop.is_set() or self._fatal:
                 return
-            delay = min(60.0, backoff) + random.uniform(0, backoff / 4)
+            if permanent:
+                delay = SLOW_RETRY_SECONDS
+            else:
+                delay = min(60.0, backoff) + random.uniform(0, backoff / 4)
             try:
                 await _sleep_or_stop(delay, self._stop)
             except asyncio.CancelledError:
                 return
-            backoff = min(60.0, backoff * 2)
+            if not permanent:
+                backoff = min(60.0, backoff * 2)
 
     async def _ensure_sidecar(self) -> None:
         marker = self._read_marker()
@@ -768,7 +785,7 @@ class BlobsdManager:
                 env=env,
             )
         except OSError as exc:
-            raise InstallError("could not start sidecar") from exc
+            raise InstallError("could not start sidecar", retryable=True) from exc
         self._child = child
         self._pump = asyncio.create_task(self._pump_log(child))
         self._write_marker(child.pid, socket_path)

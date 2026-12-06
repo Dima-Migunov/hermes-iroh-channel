@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -303,6 +304,60 @@ def _service(tmp_path):
         key_store=transport.NodeKeyStore(tmp_path / "key"),
         allowlist=_allowlist(tmp_path),
     )
+
+
+def test_ui_session_and_announcement_state_are_thread_safe(tmp_path):
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    previous_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def churn():
+            barrier.wait()
+            try:
+                for _ in range(2000):
+                    service.unbind_ui_session(session)
+                    service.bind_ui_session(session)
+            except Exception as exc:  # pragma: no cover - only on a regression
+                errors.append(exc)
+
+        def lookup():
+            barrier.wait()
+            try:
+                for _ in range(2000):
+                    service.find_ui_session("missing")
+            except Exception as exc:  # pragma: no cover - only on a regression
+                errors.append(exc)
+
+        threads = [threading.Thread(target=churn), threading.Thread(target=lookup)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+
+        for index in range(100):
+            results = []
+            start = threading.Barrier(3)
+
+            def announce(key=f"key-{index}"):
+                start.wait()
+                results.append(service.mark_tool_announced("chat", key))
+
+            threads = [threading.Thread(target=announce) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            start.wait()
+            for thread in threads:
+                thread.join()
+            assert results.count(True) == 1
+    finally:
+        sys.setswitchinterval(previous_interval)
 
 
 async def test_pending_registry_caps_calls_per_stream(tmp_path):

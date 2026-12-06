@@ -599,7 +599,7 @@ class Allowlist:
         self._validate = validate or validate_node_id
         self._lock = asyncio.Lock()
         self._file_entries: frozenset[str] = frozenset()
-        self._file_stamp: Optional[tuple[int, int]] = None
+        self._file_stamp: Optional[tuple[int, int, int, int]] = None
         self._file_unsafe: Optional[str] = None
         self._env_raw: Optional[str] = None
         self._env_cache: Optional[frozenset[str]] = None
@@ -608,12 +608,13 @@ class Allowlist:
     def _read_env(self) -> str:
         return os.environ.get(self.ENV_VAR, "")
 
-    def _file_stamp_now(self) -> Optional[tuple[int, int]]:
+    def _file_stamp_now(self) -> Optional[tuple[int, int, int, int]]:
         try:
             info = os.lstat(self.path)
         except OSError:
             return None
-        return (info.st_mtime_ns, info.st_size)
+        # ctime and mode change on chmod even when content/size do not.
+        return (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_mode)
 
     @staticmethod
     def _valid_entry(entry: Any) -> Optional[str]:
@@ -1508,26 +1509,6 @@ class LineReader:
         except asyncio.TimeoutError as exc:
             raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
 
-    async def ensure_eof(self, *, timeout: float) -> None:
-        async def _read() -> None:
-            if self._buffer:
-                raise PromptError(
-                    ERR_INVALID_ATTACHMENT,
-                    "data follows the completed attachment set",
-                )
-            if not await self._recv.read(PROMPT_READ_CHUNK):
-                return
-            raise PromptError(
-                ERR_INVALID_ATTACHMENT,
-                "data follows the completed attachment set",
-            )
-
-        try:
-            await asyncio.wait_for(_read(), timeout=timeout)
-        except asyncio.TimeoutError as exc:
-            raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
-
-
 async def read_attachment_line(
     reader: LineReader,
     deadline: float,
@@ -2109,7 +2090,7 @@ class ChannelServer:
         self._active_streams = 0
         self._node_streams: dict[str, int] = {}
         self._node_prompt_times: dict[str, deque[float]] = {}
-        self._blobs_out_clients: set = set()
+        self._blobs_out_clients: dict[str, set[int]] = {}
         self._handshake_semaphore: Optional[asyncio.Semaphore] = None
         self.rejection_count = 0
         self._last_rejection_log = 0.0
@@ -2291,6 +2272,7 @@ class ChannelServer:
             self._active_streams = 0
             self._node_streams.clear()
             self._node_prompt_times.clear()
+            self._blobs_out_clients.clear()
             self._handshake_semaphore = None
 
     async def _accept_loop(self) -> None:
@@ -2397,42 +2379,55 @@ class ChannelServer:
         except Exception:
             pass
 
+    def _drop_blobs_out_client(self, remote_id: str, connection_key: int) -> None:
+        clients = self._blobs_out_clients.get(remote_id)
+        if clients is None:
+            return
+        clients.discard(connection_key)
+        if not clients:
+            self._blobs_out_clients.pop(remote_id, None)
+
     async def _serve_connection(self, connection: Any, remote_id: str) -> None:
         stream_semaphore = asyncio.Semaphore(self.max_streams_per_connection)
-        while True:
-            try:
-                bi_stream = await connection.accept_bi()
-            except asyncio.CancelledError:
-                self._blobs_out_clients.discard(remote_id)
-                raise
-            except Exception:
-                self._blobs_out_clients.discard(remote_id)
-                return
-            if self._endpoint is None:
-                self._blobs_out_clients.discard(remote_id)
-                return
-            node_streams = self._node_streams.get(remote_id, 0)
-            if (
-                self._active_streams >= self.max_total_streams
-                or stream_semaphore.locked()
-                or node_streams >= self.max_streams_per_node
-            ):
-                if node_streams >= self.max_streams_per_node:
-                    self._log_rejection(
-                        ERR_TOO_MANY_STREAMS, node_id=remote_id
+        connection_state = {"key": id(connection), "closed": False}
+        try:
+            while True:
+                try:
+                    bi_stream = await connection.accept_bi()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
+                if self._endpoint is None:
+                    return
+                node_streams = self._node_streams.get(remote_id, 0)
+                if (
+                    self._active_streams >= self.max_total_streams
+                    or stream_semaphore.locked()
+                    or node_streams >= self.max_streams_per_node
+                ):
+                    if node_streams >= self.max_streams_per_node:
+                        self._log_rejection(
+                            ERR_TOO_MANY_STREAMS, node_id=remote_id
+                        )
+                    await self._reject_stream(bi_stream)
+                    continue
+                await stream_semaphore.acquire()
+                self._active_streams += 1
+                self._node_streams[remote_id] = node_streams + 1
+                task = asyncio.create_task(
+                    self._serve_stream_task(
+                        bi_stream,
+                        remote_id,
+                        connection_state,
+                        stream_semaphore,
                     )
-                await self._reject_stream(bi_stream)
-                continue
-            await stream_semaphore.acquire()
-            self._active_streams += 1
-            self._node_streams[remote_id] = node_streams + 1
-            task = asyncio.create_task(
-                self._serve_stream_task(
-                    bi_stream, remote_id, stream_semaphore
                 )
-            )
-            self._stream_tasks.add(task)
-            task.add_done_callback(self._stream_tasks.discard)
+                self._stream_tasks.add(task)
+                task.add_done_callback(self._stream_tasks.discard)
+        finally:
+            connection_state["closed"] = True
+            self._drop_blobs_out_client(remote_id, connection_state["key"])
 
     async def _reject_stream(self, bi_stream: Any) -> None:
         await self._send_error(bi_stream.send(), ERR_TOO_MANY_STREAMS)
@@ -2441,10 +2436,11 @@ class ChannelServer:
         self,
         bi_stream: Any,
         remote_id: str,
+        connection_state: dict,
         semaphore: asyncio.Semaphore,
     ) -> None:
         try:
-            await self._serve_stream(bi_stream, remote_id)
+            await self._serve_stream(bi_stream, remote_id, connection_state)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2533,7 +2529,9 @@ class ChannelServer:
         except Exception:
             pass
 
-    async def _serve_stream(self, bi_stream: Any, remote_id: str) -> None:
+    async def _serve_stream(
+        self, bi_stream: Any, remote_id: str, connection_state: Any = None
+    ) -> None:
         send = bi_stream.send()
         if not self._authorize_stream(remote_id):
             await self._send_error(send, ERR_UNAUTHORIZED)
@@ -2566,9 +2564,15 @@ class ChannelServer:
                 hello["commands"] = self._bounded_command_catalog(hello["features"])
             # Mutual `blobs-out` negotiation, tracked per authenticated node.
             if blobs_out and BLOBS_OUT_FEATURE in parse_hello_client_features(raw):
-                self._blobs_out_clients.add(remote_id)
+                # The stream task may outlive its connection; never record an
+                # opt-in for a connection that has already closed.
+                if connection_state is None or not connection_state["closed"]:
+                    key = 0 if connection_state is None else connection_state["key"]
+                    self._blobs_out_clients.setdefault(remote_id, set()).add(key)
+            elif connection_state is not None:
+                self._drop_blobs_out_client(remote_id, connection_state["key"])
             else:
-                self._blobs_out_clients.discard(remote_id)
+                self._drop_blobs_out_client(remote_id, 0)
             try:
                 await send.write_all(encode_frame(hello))
                 await send.finish()
@@ -2635,7 +2639,7 @@ class ChannelServer:
         )
         session.slash_prompt = prompt.text.lstrip().startswith("/")
         session.blobs_out_negotiated = (
-            remote_id in self._blobs_out_clients
+            bool(self._blobs_out_clients.get(remote_id))
             and self._blobs_out_available()
         )
         self._sessions[chat_id] = session

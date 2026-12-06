@@ -332,6 +332,40 @@ async def test_invalid_session_id_is_rejected_without_invoking_the_handler(
 # --------------------------------------------------------------------------- #
 
 
+async def test_extra_attachment_after_completion_is_ignored_control_frame(tmp_path):
+    server = make_server(tmp_path)
+    invoked = []
+    received = []
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await asyncio.sleep(0.01)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    server.on_ui_response = lambda session, frame: received.append(frame)
+    response = {
+        "type": "ui_response",
+        "request_id": "r1",
+        "tool_call_id": "c1",
+        "response_type": "answer",
+        "payload": {"value": "yes"},
+    }
+    bi = FakeBi(
+        attachment_prompt_bytes()
+        + attachment_chunk_bytes()
+        + attachment_chunk_bytes()  # extra frame after the complete set
+        + json.dumps(response).encode()
+        + b"\n"
+    )
+
+    await server._serve_stream(bi, NODE_A)
+
+    assert invoked == ["hi"]
+    assert received == [response]
+    assert bi.frames()[-1] == {"type": "done"}
+
+
 async def test_attachment_upload_reserves_session_before_reading_chunks(tmp_path):
     server = make_server(tmp_path)
     invoked: list[str] = []
@@ -879,6 +913,102 @@ async def test_per_node_stream_limit_bounds_one_node_only(tmp_path):
             task.cancel()
         await asyncio.gather(
             serve_a, serve_b, *stream_tasks, return_exceptions=True
+        )
+        server._endpoint = None
+
+
+class ClosingConnection:
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.calls = 0
+
+    async def accept_bi(self):
+        self.calls += 1
+        if self.calls == 1:
+            return self.stream
+        raise RuntimeError("connection closed")
+
+
+async def test_hello_after_connection_close_does_not_reenable_blobs_out(tmp_path):
+    server = make_server(tmp_path)
+    server.blobs_out_probe = lambda: True
+    captured = {}
+
+    async def handler(session, text):
+        captured["negotiated"] = session.blobs_out_negotiated
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    server._endpoint = object()
+    hello = FakeBi(
+        json.dumps(
+            {"type": "hello", "protocol": 3, "features": ["blobs-out"]}
+        ).encode()
+        + b"\n"
+    )
+    try:
+        await asyncio.wait_for(
+            server._serve_connection(ClosingConnection(hello), NODE_A),
+            timeout=2,
+        )
+        for task in list(server._stream_tasks):
+            await asyncio.gather(task, return_exceptions=True)
+        assert server._blobs_out_clients == {}
+
+        prompt = FakeBi(prompt_bytes())
+        await server._serve_stream(prompt, NODE_A)
+        assert captured["negotiated"] is False
+    finally:
+        server._endpoint = None
+
+
+async def test_blobs_out_survives_another_connection_closing(tmp_path):
+    server = make_server(tmp_path)
+    server.blobs_out_probe = lambda: True
+    captured = {}
+
+    async def handler(session, text):
+        captured["negotiated"] = session.blobs_out_negotiated
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    server._endpoint = object()
+    connection_a = QueueConnection(NODE_A)
+    connection_b = QueueConnection(NODE_A)
+    serve_a = asyncio.create_task(
+        server._serve_connection(connection_a, NODE_A)
+    )
+    serve_b = asyncio.create_task(
+        server._serve_connection(connection_b, NODE_A)
+    )
+    try:
+        hello = FakeBi(
+            json.dumps(
+                {"type": "hello", "protocol": 3, "features": ["blobs-out"]}
+            ).encode()
+            + b"\n"
+        )
+        connection_a.queue.put_nowait(hello)
+        await wait_until(
+            lambda: hello.frames()
+            and hello.frames()[-1].get("type") == "hello"
+        )
+        assert "blobs-out" in hello.frames()[-1]["features"]
+
+        serve_b.cancel()
+        await asyncio.gather(serve_b, return_exceptions=True)
+
+        prompt = FakeBi(prompt_bytes())
+        connection_a.queue.put_nowait(prompt)
+        await wait_until(lambda: "negotiated" in captured)
+        assert captured["negotiated"] is True
+    finally:
+        serve_a.cancel()
+        stream_tasks = list(server._stream_tasks)
+        for task in stream_tasks:
+            task.cancel()
+        await asyncio.gather(
+            serve_a, *stream_tasks, return_exceptions=True
         )
         server._endpoint = None
 

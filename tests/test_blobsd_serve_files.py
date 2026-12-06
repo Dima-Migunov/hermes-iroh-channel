@@ -247,6 +247,121 @@ async def test_serve_files_no_frame_on_traversal_or_missing_and_basename_only(tm
         assert sidecar.tickets_issued == []  # no ticket requested on invalid paths
 
 
+class _FailingSecondEmissionSession(FakeSession):
+    def __init__(self):
+        super().__init__(negotiated=True)
+        self.calls = 0
+
+    async def emit_file_ref(self, **kwargs):
+        self.calls += 1
+        if self.calls == 2:
+            return False
+        self.emitted.append(kwargs)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_serve_files_reports_partial_offer_when_emission_fails(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("a", encoding="utf-8")
+    (root / "b.txt").write_text("b", encoding="utf-8")
+    socket_path = tmp_path / "s.sock"
+    session = _FailingSecondEmissionSession()
+    service = FakeService(session)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+    async with FakeSidecar(socket_path, root):
+        out = json.loads(
+            await blobsd.serve_files(
+                service, {"paths": ["a.txt", "b.txt"]}, {"session_id": "s"}, cfg
+            )
+        )
+
+    assert out["ok"] is False
+    assert out["name"] == "b.txt"
+    assert out["offered"] == 1
+    assert [entry["name"] for entry in out["files"]] == ["a.txt"]
+    assert len(session.emitted) == 1
+    assert "SECRET-TICKET" not in json.dumps(out)
+
+
+@pytest.mark.asyncio
+async def test_serve_files_rejects_plugin_state_paths(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    key = root / "node.key"
+    key.write_text("key", encoding="utf-8")
+    allowlist = root / "allowlist.json"
+    allowlist.write_text("{}", encoding="utf-8")
+    managed = root / "managed"
+    managed.mkdir()
+    (managed / "files.key").write_text("sidecar-key", encoding="utf-8")
+    (root / "public.txt").write_text("ok", encoding="utf-8")
+    os.link(key, root / "hardlink.bin")
+    configured_socket = root / "configured.sock"
+    configured_socket.write_text("not a socket", encoding="utf-8")
+    socket_path = tmp_path / "s.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session)
+    service.key_store = type("KeyStore", (), {"path": key})()
+    service.allowlist.path = allowlist
+    service.blobsd_manager = type(
+        "Manager",
+        (),
+        {
+            "managed_dir": managed,
+            "is_ready": lambda self: True,
+            "trusts_node": lambda self, node_id: True,
+        },
+    )()
+    service.blobsd_config = type(
+        "Config", (), {"socket_path": configured_socket}
+    )()
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+    async with FakeSidecar(socket_path, root) as sidecar:
+        for relpath in (
+            "node.key",
+            "allowlist.json",
+            "managed/files.key",
+            "hardlink.bin",
+            "configured.sock",
+        ):
+            out = json.loads(
+                await blobsd.serve_files(
+                    service, {"paths": [relpath]}, {"session_id": "s"}, cfg
+                )
+            )
+            assert out["ok"] is False
+            assert out["name"] == relpath.rsplit("/", 1)[-1]
+            assert str(root) not in json.dumps(out)
+        assert session.emitted == []
+        assert sidecar.tickets_issued == []
+
+
+@pytest.mark.asyncio
+async def test_serve_files_fails_closed_when_protected_path_unresolvable(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "f.txt").write_text("ok", encoding="utf-8")
+    loop = root / "loop"
+    os.symlink("loop", loop)
+    socket_path = tmp_path / "s.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session)
+    service.key_store = type("KeyStore", (), {"path": loop})()
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+    async with FakeSidecar(socket_path, root) as sidecar:
+        out = json.loads(
+            await blobsd.serve_files(
+                service, {"paths": ["f.txt"]}, {"session_id": "s"}, cfg
+            )
+        )
+
+    assert out["ok"] is False
+    assert session.emitted == []
+    assert sidecar.tickets_issued == []
+
+
 @pytest.mark.asyncio
 async def test_serve_files_sidecar_failure_generic_error(tmp_path):
     root = tmp_path / "root"
@@ -470,6 +585,7 @@ def test_platform_hint_both_ways():
     assert "directory listing" in on.lower() or "directory listings" in on.lower()
     assert "explicitly asks" in on.lower()
     assert "not a request to send" in on.lower()
+    assert "plugin state paths are rejected" in on.lower()
     # legacy clause removed only when registered
     assert "Assistant-to-user file delivery is not supported" not in on
 
@@ -489,3 +605,4 @@ def test_serve_files_schema_requires_explicit_request():
     description = tools._SERVE_FILES_SCHEMA["description"].lower()
     assert "explicitly asks" in description
     assert "not a request to send" in description
+    assert "plugin state paths are rejected" in description
