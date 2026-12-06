@@ -1317,7 +1317,7 @@ plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **3.5.0** (this plugin) with
+**Matching release pair:** `iroh-channel` **3.6.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.17.0**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
 (`ui_contract/manifest.json`, contract version 1, protocol 3) are released
