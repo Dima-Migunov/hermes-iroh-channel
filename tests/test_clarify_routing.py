@@ -288,5 +288,5 @@ def test_register_tools_does_not_shadow_clarify():
     ctx = Ctx()
     assert iroh_tools.register_tools(ctx) is True
     names = [registration["name"] for registration in ctx.registrations]
-    assert {"present", "prompt_user", "render_spec"}.issubset(set(names))
+    assert {"iroh_present", "iroh_prompt_user", "iroh_render_spec"}.issubset(set(names))
     assert "clarify" not in names

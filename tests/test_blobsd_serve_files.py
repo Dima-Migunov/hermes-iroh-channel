@@ -505,7 +505,7 @@ def test_register_serve_files_when_root_readable_while_sidecar_starts(tmp_path):
     cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=tmp_path / "missing.sock")
     assert tools.register_serve_files(ctx, service, cfg) is True
     assert len(ctx.registrations) == 1
-    assert ctx.registrations[0]["name"] == "serve_files"
+    assert ctx.registrations[0]["name"] == "iroh_serve_files"
 
 
 def test_register_serve_files_refused_on_unreadable_root(tmp_path):
@@ -549,8 +549,9 @@ async def test_register_serve_files_when_sidecar_healthy_and_allowlisted(tmp_pat
     assert ok is True
     assert len(ctx.registrations) == 1
     reg = ctx.registrations[0]
-    assert reg["name"] == "serve_files"
-    assert reg["schema"]["name"] == "serve_files"
+    assert reg["name"] == "iroh_serve_files"
+    assert reg["schema"]["name"] == "iroh_serve_files"
+    assert reg["default_platforms"] == ("iroh",)
     params = reg["schema"]["parameters"]
     assert params["properties"]["paths"]["maxItems"] == 10
     assert params["properties"]["paths"]["minItems"] == 1

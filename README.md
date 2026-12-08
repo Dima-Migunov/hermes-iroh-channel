@@ -1199,10 +1199,10 @@ owner-only under the plugin state directory, starts it, pins its node id in
 `blobsd.trust`, and restarts it if it crashes. A healthy external sidecar is
 used untouched. Windows servers fail closed.
 
-The model-facing `serve_files` tool is registered whenever `files_dir` is
+The model-facing `iroh_serve_files` tool is registered whenever `files_dir` is
 readable and the platform is supported. While the sidecar is downloading or
 starting, calls return a generic retryable error; `blobs-out` is advertised
-only when the sidecar is ready. The model calls `serve_files` with `paths`
+only when the sidecar is ready. The model calls `iroh_serve_files` with `paths`
 (1-10, relative to the served root, no `..`, no absolute paths, regular files
 only, symlink escapes rejected; archive directories first) and an optional
 `caption` (<=2000 chars). `files_dir` must not expose plugin state: a path
@@ -1260,7 +1260,7 @@ Config keys (platform `gateway.platforms.iroh.*`, or env
 - **Inbound attachments.** Users can send images and files for the current turn,
   and Hermes stages them for that turn. Replies remain streamed plain text.
 - **Outbound files (optional).** When `files_dir` is configured (managed or
-  external `blobsd` sidecar), `serve_files` + `blobs-out` deliver agent files
+  external `blobsd` sidecar), `iroh_serve_files` + `blobs-out` deliver agent files
   to capable clients via `file_ref` (see *Outbound file delivery*); otherwise
   the platform hint says assistant-to-user file delivery is not supported.
 - **No typing indicators.** `send_typing` is a no-op.
@@ -1317,7 +1317,7 @@ plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **3.6.0** (this plugin) with
+**Matching release pair:** `iroh-channel` **3.6.1** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.17.0**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
 (`ui_contract/manifest.json`, contract version 1, protocol 3) are released

@@ -57,8 +57,8 @@ FILE_DELIVERY_UNSUPPORTED = (
     "or images."
 )
 SERVE_FILES_GUIDANCE = (
-    "Assistant-to-user file delivery IS supported via the `serve_files` tool when "
-    "it is registered: call `serve_files` with `paths` (1-10 files per call, "
+    "Assistant-to-user file delivery IS supported via the `iroh_serve_files` tool when "
+    "it is registered: call `iroh_serve_files` with `paths` (1-10 files per call, "
     "relative to the served root, no `..`, no absolute paths, regular files "
     "only, symlink escapes rejected; plugin state paths are rejected; archive a "
     "directory yourself first) and an optional `caption` (<=2000 chars). Call "
@@ -115,6 +115,17 @@ TOOL_ARG_UI_KEYS_MAX = 256
 TOOL_ARG_UI_ITEMS_MAX = 256
 TOOL_ARG_UI_DEPTH_MAX = 16
 UI_TOOL_NAMES = frozenset({"present", "prompt_user", "render_spec"})
+TOOL_PREFIX = "iroh_"
+OWNED_TOOL_NAMES = frozenset((*UI_TOOL_NAMES, "serve_files"))
+
+
+def _base_tool_name(name: str) -> str:
+    """Map a prefixed registration name back to the wire/tool mode name."""
+    if isinstance(name, str) and name.startswith(TOOL_PREFIX):
+        candidate = name[len(TOOL_PREFIX):]
+        if candidate in OWNED_TOOL_NAMES:
+            return candidate
+    return name
 UI_RESPONSE_FOR_MODE = {
     "prompt_user": "answer",
     "render_spec": "spec_validation",
@@ -693,6 +704,8 @@ class ChannelService:
                 reason="invalid_tool_name",
             )
             return
+        name = _base_tool_name(name)
+        diag_tool_name = _diagnostic_identifier(name, private)
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(
@@ -2065,6 +2078,7 @@ def _bound_tool_arguments(
     """Return ``(object, truncated)`` or None when no safe object can be built."""
     if not isinstance(arguments, Mapping):
         return None
+    tool_name = _base_tool_name(tool_name)
     preserved = frozenset({"file"}) if tool_name == "read_file" else frozenset()
     ui_mode = tool_name in UI_TOOL_NAMES
     limit = TOOL_ARG_UI_MAX_BYTES if ui_mode else TOOL_ARG_MAX_BYTES
@@ -2147,7 +2161,7 @@ def _tool_call_record(call: Any) -> Optional[dict]:
     identifier = _read_field(call, "id", "tool_call_id")
     return {
         "id": identifier if isinstance(identifier, str) else "",
-        "name": name,
+        "name": _base_tool_name(name),
         "arguments": dict(raw_arguments),
     }
 

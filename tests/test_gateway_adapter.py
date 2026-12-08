@@ -4191,9 +4191,9 @@ def test_platform_hint_with_ui_names_all_three_tools_and_same_turn():
     hint = gateway_adapter._platform_hint(True)
 
     assert hint.startswith(gateway_adapter.PLATFORM_HINT)
-    assert "`present`" in hint
-    assert "`prompt_user`" in hint
-    assert "`render_spec`" in hint
+    assert "`iroh_present`" in hint
+    assert "`iroh_prompt_user`" in hint
+    assert "`iroh_render_spec`" in hint
     assert "same turn" in hint.lower()
     assert "⟨answer⟩" in hint
     assert "legacy" in hint.lower()
@@ -4260,17 +4260,22 @@ def test_present_tool_registration_uses_iroh_toolset():
 
     assert iroh_tools.register_tools(ctx) is True
     assert [item["name"] for item in ctx.tool_registrations] == [
-        "present",
-        "prompt_user",
-        "render_spec",
+        "iroh_present",
+        "iroh_prompt_user",
+        "iroh_render_spec",
     ]
     registrations = {item["name"]: item for item in ctx.tool_registrations}
-    assert registrations["present"]["schema"] is iroh_tools.PRESENT_TOOL_SCHEMA
-    assert registrations["present"]["toolset"] == "iroh"
-    assert registrations["present"]["handler"] is iroh_tools._present
-    assert registrations["present"]["is_async"] is False
-    assert registrations["prompt_user"]["is_async"] is True
-    assert registrations["render_spec"]["is_async"] is True
+    assert registrations["iroh_present"]["schema"]["name"] == "iroh_present"
+    assert (
+        registrations["iroh_present"]["schema"]["parameters"]
+        == iroh_tools.PRESENT_TOOL_SCHEMA["parameters"]
+    )
+    assert registrations["iroh_present"]["toolset"] == "iroh"
+    assert registrations["iroh_present"]["default_platforms"] == ("iroh",)
+    assert registrations["iroh_present"]["handler"] is iroh_tools._present
+    assert registrations["iroh_present"]["is_async"] is False
+    assert registrations["iroh_prompt_user"]["is_async"] is True
+    assert registrations["iroh_render_spec"]["is_async"] is True
 
 
 @pytest.mark.parametrize("args", [None, {}, {"components": []}])
@@ -4292,11 +4297,11 @@ def test_present_tool_registration_reuses_same_manifest():
     adapter = FakeToolContext(registry, manifest)
 
     assert iroh_tools.register_tools(deferred) is True
-    handler = registry["present"]["handler"]
+    handler = registry["iroh_present"]["handler"]
     assert iroh_tools.register_tools(adapter) is True
 
     assert adapter.tool_registrations == []
-    assert registry["present"]["handler"] is handler
+    assert registry["iroh_present"]["handler"] is handler
 
 
 def test_present_tool_registration_without_interface_is_unavailable(caplog):
@@ -4450,8 +4455,8 @@ def test_register_with_tool_interface_adds_interactive_hint(fake_hermes):
 
     gateway_adapter.register(ctx)
 
-    assert ctx.registry["present"]["toolset"] == "iroh"
-    assert "present" in ctx.platforms[0]["platform_hint"]
+    assert ctx.registry["iroh_present"]["toolset"] == "iroh"
+    assert "iroh_present" in ctx.platforms[0]["platform_hint"]
     assert "⟨answer⟩" in ctx.platforms[0]["platform_hint"]
     gateway_adapter.ChannelService.reset()
 
@@ -4464,12 +4469,12 @@ def test_register_reuses_deferred_present_tool(fake_hermes):
     deferred = FakeToolContext(registry, manifest)
     adapter = FakeToolContext(registry, manifest)
     assert iroh_tools.register_tools(deferred) is True
-    handler = registry["present"]["handler"]
+    handler = registry["iroh_present"]["handler"]
 
     gateway_adapter.register(adapter)
 
     assert adapter.tool_registrations == []
-    assert registry["present"]["handler"] is handler
+    assert registry["iroh_present"]["handler"] is handler
     assert "⟨answer⟩" in adapter.platforms[0]["platform_hint"]
     gateway_adapter.ChannelService.reset()
 

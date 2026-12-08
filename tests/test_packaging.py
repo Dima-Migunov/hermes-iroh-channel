@@ -51,9 +51,9 @@ def test_manifest_declares_ui_tools():
     text = MANIFEST.read_text(encoding="utf-8")
 
     assert "provides_tools:" in text
-    assert "- present" in text
-    assert "- prompt_user" in text
-    assert "- render_spec" in text
+    assert "- iroh_present" in text
+    assert "- iroh_prompt_user" in text
+    assert "- iroh_render_spec" in text
 
 
 def test_manifest_declares_pre_tool_call_hook():

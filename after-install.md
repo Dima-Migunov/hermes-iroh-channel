@@ -154,7 +154,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-3 clients (`hermes-iroh-app` 0.17.0 paired with `iroh-channel` 3.6.0)
+Protocol-3 clients (`hermes-iroh-app` 0.17.0 paired with `iroh-channel` 3.6.1)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`
@@ -221,7 +221,7 @@ instead of silently changing the identity.
 
 ---
 
-### Optional: outbound file delivery (`serve_files` + `blobs-out`)
+### Optional: outbound file delivery (`iroh_serve_files` + `blobs-out`)
 
 Disabled by default and fail-closed. The normal setup is one setting:
 
@@ -234,7 +234,7 @@ Disabled by default and fail-closed. The normal setup is one setting:
    `blobsd` binary from its own `v<plugin version>` release, verifies
    `SHA256SUMS.txt`, installs it owner-only under the plugin state directory,
    starts it, and pins its node id. No manual sidecar, key, or allowlist entry
-   for the sidecar is needed. `serve_files` is registered as soon as the root
+   for the sidecar is needed. `iroh_serve_files` is registered as soon as the root
    is readable; calls return a retryable error while the sidecar downloads or
    starts. `blobs-out` is advertised only when it is ready.
 
@@ -257,7 +257,7 @@ sidecar.
 
 | Issue | Solution |
 |-------|----------|
-| `serve_files` not registered | `files_dir` unset/unreadable or the server platform is Windows/unsupported |
+| `iroh_serve_files` not registered | `files_dir` unset/unreadable or the server platform is Windows/unsupported |
 | `files: starting` for minutes | First managed install is downloading; a 404/network failure retries five times quickly, then every five minutes. Check the gateway log for state, not paths |
 | `files: unavailable (checksum failed)` | The release asset did not match `SHA256SUMS.txt`; nothing was executed. Retry after the release finishes uploading |
 | `files: unavailable (control socket occupied)` | An unresponsive process the plugin did not start owns `blobsd_socket`; stop it or choose another socket |
