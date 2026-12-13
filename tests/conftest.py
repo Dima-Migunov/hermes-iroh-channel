@@ -49,10 +49,14 @@ def _secure_umask():
 
 @pytest.fixture(autouse=True)
 async def _register_uniffi_event_loop():
+    """Bind uniffi to the test loop; skipped when the SDK is absent or popped."""
     if HAS_IROH:
-        import iroh
+        try:
+            import iroh
 
-        iroh.iroh_ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+            iroh.iroh_ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+        except (ImportError, AttributeError):
+            pass
     yield
 
 

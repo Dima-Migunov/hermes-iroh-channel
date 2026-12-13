@@ -97,6 +97,15 @@ def test_tool_wait_and_result_frames():
     assert result["type"] == "tool_result"
     assert result["request_id"] == "req-1"
     assert result["tool_call_id"] == "call-1"
+    # Byte-exact wire pin: key order and separators are part of the contract.
+    assert transport.encode_frame(wait) == (
+        b'{"type":"tool_wait","request_id":"req-1","tool_call_id":"call-1",'
+        b'"mode":"prompt_user"}\n'
+    )
+    assert transport.encode_frame(result) == (
+        b'{"type":"tool_result","request_id":"req-1",'
+        b'"tool_call_id":"call-1","mode":"prompt_user"}\n'
+    )
 
 
 def test_parse_ui_response_valid():
@@ -396,6 +405,49 @@ async def test_duplicate_and_cross_stream_responses_are_ignored(tmp_path):
     assert service.resolve_ui_response(session, response) is True
     assert service.resolve_ui_response(session, response) is False
     assert pending.future.result() == {"value": "yes"}
+
+
+async def test_deferred_tool_result_write_is_held_until_it_runs(tmp_path):
+    import gc
+
+    import gateway_adapter
+
+    service = _service(tmp_path)
+    session = _FakeUISession()
+    service.bind_ui_session(session)
+    gate = asyncio.Event()
+    written = []
+
+    async def blocked_emit(request_id, tool_call_id, mode):
+        await gate.wait()
+        written.append((request_id, tool_call_id, mode))
+        return True
+
+    session.emit_tool_result = blocked_emit
+    pending = service.begin_ui_call(session, session.chat_id, "c1", "prompt_user")
+
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": pending.request_id,
+            "tool_call_id": "c1",
+            "response_type": "answer",
+            "payload": {"value": "yes"},
+        },
+    ) is True
+
+    # Drop every local reference and collect: the frame write must still be
+    # held by the service, not only by the loop's weak task reference.
+    gc.collect()
+    assert written == []
+    assert len(gateway_adapter._DEFERRED_UI_WRITES) == 1
+
+    gate.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert written == [(pending.request_id, "c1", "prompt_user")]
+    assert gateway_adapter._DEFERRED_UI_WRITES == set()
 
 
 async def test_wrong_response_type_does_not_resolve(tmp_path):

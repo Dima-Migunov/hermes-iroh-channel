@@ -1666,11 +1666,41 @@ async def test_completed_split_progress_repeated_in_final_edit_announces_once(
     assert deltas == [PROGRESS]
 
 
+async def test_turn_end_forgets_a_capture_from_the_previous_turn(tmp_path):
+    adapter, service = make_adapter(tmp_path)
+    first, _first_send = make_session(tmp_path)
+    await register_session(adapter, service, first)
+    service.bind_ui_session(first, "s1")
+    service.remember_tool_call("s1", "call_1", "web_search", {"query": QUERY})
+    assert [record["id"] for record in service.pending_tool_calls("s1")] == [
+        "call_1"
+    ]
+
+    # Turn 1 ends: the capture is keyed by the Hermes session id, which the
+    # stream-end path must resolve before it drops the alias.
+    adapter.gateway_runner = FakeRunner({first.chat_id: tool_agent()})
+    await adapter.edit_message(first.chat_id, "m1", "done", finalize=True)
+
+    assert service.pending_tool_calls("s1") == []
+
+    # Turn 2 replays the same progress line on a fresh stream for the same chat:
+    # the ended turn's call must not be announced again.
+    second, second_send = make_session(tmp_path)
+    await register_session(adapter, service, second)
+    adapter.gateway_runner = FakeRunner({second.chat_id: tool_agent()})
+
+    await adapter.send(second.chat_id, PROGRESS)
+
+    assert [frame["type"] for frame in second_send.frames()] == [
+        "start",
+        "delta",
+    ]
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
-        '{"query":"sk-live-secret-value", broken',
-        '["sk-live-secret-value"]',
+        '{"query":"sk-live-secret-value", broken',        '["sk-live-secret-value"]',
         '"sk-live-secret-value"',
         "null",
         ["sk-live-secret-value"],
@@ -4396,6 +4426,49 @@ def test_register_is_quiet_when_iroh_sdk_is_available(
         "iroh SDK is not importable" in record.getMessage()
         for record in caplog.records
     )
+    gateway_adapter.ChannelService.reset()
+
+
+def test_register_wires_the_same_steps_in_the_same_order(fake_hermes, monkeypatch):
+    import blobsd
+
+    monkeypatch.delenv(blobsd.FILES_DIR_ENV, raising=False)
+    events: list[tuple[str, str]] = []
+
+    class OrderedContext(FakeToolContext):
+        def register_tool(self, **kwargs):
+            events.append(("tool", kwargs["name"]))
+            return super().register_tool(**kwargs)
+
+        def register_hook(self, name, callback):
+            events.append(("hook", name))
+            super().register_hook(name, callback)
+
+        def register_platform(self, **kwargs):
+            events.append(("platform", kwargs["name"]))
+            super().register_platform(**kwargs)
+
+        def register_command(self, **kwargs):
+            events.append(("command", kwargs["name"]))
+            super().register_command(**kwargs)
+
+    ctx = OrderedContext()
+
+    gateway_adapter.register(ctx)
+
+    assert events == [
+        ("tool", "iroh_present"),
+        ("tool", "iroh_prompt_user"),
+        ("tool", "iroh_render_spec"),
+        ("hook", "pre_tool_call"),
+        ("platform", "iroh"),
+        ("command", "iroh_info"),
+        ("command", "iroh-info"),
+        ("command", "iroh_allow"),
+        ("command", "iroh-allow"),
+        ("command", "iroh_revoke"),
+        ("command", "iroh-revoke"),
+    ]
     gateway_adapter.ChannelService.reset()
 
 

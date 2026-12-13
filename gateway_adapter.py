@@ -291,6 +291,29 @@ def _debug_tool_frames(event: str, **fields: Any) -> None:
     logger.debug("iroh tool-frames debug: %s", " ".join(parts))
 
 
+_DEFERRED_UI_WRITES: set[asyncio.Task] = set()
+
+
+def _spawn_ui_write(coro: Any) -> None:
+    """Run a fire-and-forget frame write that outlives its caller.
+
+    The event loop only keeps a weak reference to a task, so a dropped
+    reference can collect the write mid-frame; hold it until it is done.
+    """
+    task = asyncio.create_task(coro)
+    _DEFERRED_UI_WRITES.add(task)
+    task.add_done_callback(_DEFERRED_UI_WRITES.discard)
+
+
+def _ui_error(error: str, **fields: Any) -> dict:
+    """The one error shape a UI tool result uses; key order is contractual."""
+    return {"ok": False, "error": error, **fields}
+
+
+def _ui_error_json(error: str, **fields: Any) -> str:
+    return json.dumps(_ui_error(error, **fields), separators=(",", ":"))
+
+
 class ResponseRouter:
     """Converts cumulative Hermes content into append-only deltas."""
 
@@ -596,9 +619,13 @@ class ChannelService:
         self,
         key_store: Optional[transport.NodeKeyStore] = None,
         allowlist: Optional[transport.Allowlist] = None,
+        blobsd_manager_factory: Optional[Callable[..., Any]] = None,
+        server_factory: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.key_store = key_store or transport.NodeKeyStore()
         self.allowlist = allowlist or transport.Allowlist()
+        self.blobsd_manager_factory = blobsd_manager_factory
+        self.server_factory = server_factory or transport.ChannelServer
         self.server: Optional[transport.ChannelServer] = None
         self._lifecycle_lock: Optional[asyncio.Lock] = None
         self.router = ResponseRouter()
@@ -627,6 +654,25 @@ class ChannelService:
         with self._ui_state_lock:
             self._announced_tools.pop(chat_id, None)
         self._history_cache.pop(chat_id, None)
+
+    def release_turn_state(self, chat_id: str) -> None:
+        """Forget turn-scoped captures and announcements for one chat.
+
+        Captured pre-execution calls are keyed by Hermes session id, so resolve
+        that alias here, before ``unbind_ui_session`` drops it.
+        """
+        with self._ui_state_lock:
+            session = self._ui_sessions.get(chat_id)
+            aliases = [
+                key
+                for key, candidate in self._ui_sessions.items()
+                if candidate is session and key != chat_id
+            ]
+        if aliases:
+            with self._pending_lock:
+                for key in aliases:
+                    self._pending_tools.pop(key, None)
+        self.release_tool_tracking(chat_id)
 
     def history_tool_calls(self, chat_id: str, messages: list) -> list[dict]:
         """Return parsed tool calls, re-parsing only when the history changed."""
@@ -945,7 +991,7 @@ class ChannelService:
             self._pending_ui.pop(key, None)
         pending.future.set_result(frame.get("payload"))
         if not session.terminal:
-            asyncio.create_task(
+            _spawn_ui_write(
                 session.emit_tool_result(
                     pending.request_id,
                     pending.tool_call_id,
@@ -981,7 +1027,7 @@ class ChannelService:
             )
             pending = self._pending_ui.pop(key, None) if key is not None else None
         if pending is not None and not pending.future.done():
-            pending.future.set_result({"ok": False, "error": "cancelled"})
+            pending.future.set_result(_ui_error("cancelled"))
         return pending
 
     def cancel_session_ui_calls(
@@ -995,9 +1041,7 @@ class ChannelService:
             pendings = [self._pending_ui.pop(key) for key in keys]
         for pending in pendings:
             if not pending.future.done():
-                pending.future.set_result(
-                    {"ok": False, "error": "cancelled"}
-                )
+                pending.future.set_result(_ui_error("cancelled"))
 
     def cancel_all_ui_calls(self) -> None:
         with self._pending_ui_lock:
@@ -1005,9 +1049,7 @@ class ChannelService:
             self._pending_ui.clear()
         for pending in pendings:
             if not pending.future.done():
-                pending.future.set_result(
-                    {"ok": False, "error": "cancelled"}
-                )
+                pending.future.set_result(_ui_error("cancelled"))
 
     def _ui_call_context(
         self, mode: str, arguments: dict, context: dict
@@ -1054,28 +1096,20 @@ class ChannelService:
         """Announce one interactive call; return the pending call or an encoded error."""
         resolved = self._ui_call_context(mode, arguments, context)
         if resolved is None:
-            return None, json.dumps(
-                {"ok": False, "error": "no_active_stream"}, separators=(",", ":")
-            )
+            return None, _ui_error_json("no_active_stream")
         session, call_id, arguments = resolved
         key = f"id:{call_id}"
         if not self.mark_tool_announced(session.chat_id, key):
-            return None, json.dumps(
-                {"ok": False, "error": "duplicate_call"}, separators=(",", ":")
-            )
+            return None, _ui_error_json("duplicate_call")
         prepared = _bound_tool_arguments(arguments, mode)
         if prepared is None:
-            return None, json.dumps(
-                {"ok": False, "error": "invalid_arguments"}, separators=(",", ":")
-            )
+            return None, _ui_error_json("invalid_arguments")
         bounded, _truncated = prepared
         pending = self.begin_ui_call(
             session, context.get("session_id") or session.chat_id, call_id, mode
         )
         if pending is None:
-            return None, json.dumps(
-                {"ok": False, "error": "too_many_pending"}, separators=(",", ":")
-            )
+            return None, _ui_error_json("too_many_pending")
         try:
             announced = await self._ui_emit(
                 session,
@@ -1093,9 +1127,7 @@ class ChannelService:
             announced = waited = False
         if not (announced and waited):
             self.finish_ui_call(pending, None)
-            return None, json.dumps(
-                {"ok": False, "error": "frame_rejected"}, separators=(",", ":")
-            )
+            return None, _ui_error_json("frame_rejected")
         return pending, ""
 
     async def await_ui_wait(self, pending: PendingUICall) -> str:
@@ -1107,28 +1139,18 @@ class ChannelService:
             )
         except asyncio.TimeoutError:
             self.finish_ui_call(pending, None)
-            return json.dumps(
-                {"ok": False, "error": "timeout"}, separators=(",", ":")
-            )
+            return _ui_error_json("timeout")
         except asyncio.CancelledError:
             self.finish_ui_call(pending, None)
             raise
         if not isinstance(payload, dict):
-            return json.dumps(
-                {"ok": False, "error": "cancelled"}, separators=(",", ":")
-            )
+            return _ui_error_json("cancelled")
         try:
             encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
-            return json.dumps(
-                {"ok": False, "error": "invalid_response"},
-                separators=(",", ":"),
-            )
+            return _ui_error_json("invalid_response")
         if len(encoded.encode("utf-8")) > TOOL_ARG_UI_MAX_BYTES:
-            return json.dumps(
-                {"ok": False, "error": "response_too_large"},
-                separators=(",", ":"),
-            )
+            return _ui_error_json("response_too_large")
         return encoded
 
     async def wait_ui_call(
@@ -1164,7 +1186,7 @@ class ChannelService:
             if self.server is not None and self.server.running:
                 return self.server
             limits = transport.server_limits_from_env()
-            server = transport.ChannelServer(
+            server = self.server_factory(
                 key_store=self.key_store,
                 allowlist=self.allowlist,
                 turn_timeout=transport.turn_timeout_from_env(),
@@ -1202,9 +1224,9 @@ class ChannelService:
         )
         if current is None or current is session:
             self.cancel_session_ui_calls(session)
+            self.release_turn_state(session.chat_id)
             self.unbind_ui_session(session)
             self.router.release(session.chat_id)
-            self.release_tool_tracking(session.chat_id)
 
     def node_id(self) -> str:
         return self.key_store.node_id()
@@ -1289,29 +1311,44 @@ async def handle_info(service: ChannelService, args: str = "") -> str:
     return format_info(service)
 
 
-async def handle_allow(service: ChannelService, args: str = "") -> str:
+async def _change_allowlist(
+    service: ChannelService,
+    args: str,
+    *,
+    usage: str,
+    change: Callable[[str], Any],
+) -> tuple[Optional[str], str]:
+    """Normalize one node id and apply ``change``; returns (id, error line)."""
     parts = (args or "").split()
     if len(parts) != 1:
-        return "usage: /iroh_allow <client_node_id>"
+        return None, usage
     try:
-        normalized = await service.allowlist.add(parts[0])
+        return await change(parts[0]), ""
     except ValueError as exc:
-        return f"invalid node id: {exc}"
+        return None, f"invalid node id: {exc}"
     except OSError as exc:
-        return f"could not update allowlist: {type(exc).__name__}"
-    return f"allowlisted: {normalized}"
+        return None, f"could not update allowlist: {type(exc).__name__}"
+
+
+async def handle_allow(service: ChannelService, args: str = "") -> str:
+    normalized, error = await _change_allowlist(
+        service,
+        args,
+        usage="usage: /iroh_allow <client_node_id>",
+        change=service.allowlist.add,
+    )
+    return error or f"allowlisted: {normalized}"
 
 
 async def handle_revoke(service: ChannelService, args: str = "") -> str:
-    parts = (args or "").split()
-    if len(parts) != 1:
-        return "usage: /iroh_revoke <client_node_id>"
-    try:
-        normalized = await service.allowlist.remove(parts[0])
-    except ValueError as exc:
-        return f"invalid node id: {exc}"
-    except OSError as exc:
-        return f"could not update allowlist: {type(exc).__name__}"
+    normalized, error = await _change_allowlist(
+        service,
+        args,
+        usage="usage: /iroh_revoke <client_node_id>",
+        change=service.allowlist.remove,
+    )
+    if error:
+        return error
     if service.allowlist.check(normalized):
         return (
             f"still authorized: {normalized} "
@@ -2088,19 +2125,29 @@ def _bound_tool_arguments(
     )
     if not isinstance(bounded, dict):
         return None
+    # One accounting pass: keep every encoded piece's size, so the truncation
+    # loop below never re-serializes the whole object.
+    key_sizes: dict[str, int] = {}
+    value_sizes: dict[str, int] = {}
+    marker_size = _json_size("[truncated]")
     for key in list(bounded):
         try:
-            size = _json_size(bounded[key])
+            key_size = _json_size(key)
+            value_size = _json_size(bounded[key])
+            if value_size > limit:
+                bounded[key] = "[truncated]"
+                value_size = marker_size
+                truncated[0] = True
         except (TypeError, ValueError):
             return None
-        if size > limit:
-            bounded[key] = "[truncated]"
-            truncated[0] = True
+        key_sizes[key] = key_size
+        value_sizes[key] = value_size
+    total = (
+        2
+        + sum(key_sizes[key] + 1 + value_sizes[key] for key in bounded)
+        + max(0, len(bounded) - 1)
+    )
     while bounded:
-        try:
-            total = _json_size(bounded)
-        except (TypeError, ValueError):
-            return None
         if total <= limit:
             break
         if (
@@ -2108,15 +2155,23 @@ def _bound_tool_arguments(
             and isinstance(bounded.get("content"), str)
             and bounded["content"] != "[truncated]"
         ):
-            bounded["content"] = "[truncated]"
+            target = "content"
         elif (
             ui_mode
             and "components" in bounded
             and bounded["components"] != "[truncated]"
         ):
-            bounded["components"] = "[truncated]"
+            target = "components"
         else:
-            bounded.popitem()
+            target, _dropped = bounded.popitem()
+            total -= key_sizes.pop(target) + 1 + value_sizes.pop(target)
+            if bounded:
+                total -= 1
+            truncated[0] = True
+            continue
+        total += marker_size - value_sizes[target]
+        value_sizes[target] = marker_size
+        bounded[target] = "[truncated]"
         truncated[0] = True
     if not bounded and arguments:
         return None
@@ -2692,7 +2747,7 @@ async def deliver_message(
                 metadata = None
         await session.finish(metadata=metadata)
         service.router.release(session.chat_id)
-        service.release_tool_tracking(session.chat_id)
+        service.release_turn_state(session.chat_id)
 
 
 async def _stage_attachments(
@@ -3148,10 +3203,6 @@ def build_adapter_class(
 
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
-    from gateway.config import Platform
-    from gateway.platforms.base import BasePlatformAdapter, SendResult
-    from gateway.platforms.event import MessageEvent
-
     if not transport.iroh_available():
         logger.warning(
             "iroh SDK is not importable; the iroh platform stays unavailable "
@@ -3160,7 +3211,15 @@ def register(ctx: Any) -> None:
         )
 
     service = ChannelService.get()
+    ui_available = _register_tools(ctx, service)
+    serve_files_available = _register_blobsd(ctx, service)
+    _register_tool_capture_hook(ctx, service)
+    _register_platform(ctx, service, ui_available, serve_files_available)
+    _register_commands(ctx, service)
 
+
+def _load_tools() -> Any:
+    """Import the sibling ``tools`` module, never one shadowing it."""
     try:
         from . import tools as iroh_tools
     except ImportError:
@@ -3174,10 +3233,18 @@ def register(ctx: Any) -> None:
             raise ImportError(
                 "refusing to load tools from outside the plugin directory"
             ) from None
-    iroh_tools.configure(service)
-    ui_available = iroh_tools.register_tools(ctx)
+    return iroh_tools
 
-    # Outbound file delivery (optional, fail-closed): `serve_files` + `blobs-out`.
+
+def _register_tools(ctx: Any, service: ChannelService) -> bool:
+    """Register the model-facing tools; True when the UI tools are available."""
+    iroh_tools = _load_tools()
+    iroh_tools.configure(service)
+    return iroh_tools.register_tools(ctx)
+
+
+def _register_blobsd(ctx: Any, service: ChannelService) -> bool:
+    """Resolve the sidecar config (optional, fail-closed) and register the tool."""
     try:
         from . import blobsd as iroh_blobsd
     except ImportError:
@@ -3194,7 +3261,8 @@ def register(ctx: Any) -> None:
             from . import blobsd_manager
         except ImportError:
             import blobsd_manager
-        service.blobsd_manager = blobsd_manager.BlobsdManager(
+        factory = service.blobsd_manager_factory or blobsd_manager.BlobsdManager
+        service.blobsd_manager = factory(
             blobsd_config,
             state_dir=transport.default_state_dir(),
             allowlist=service.allowlist,
@@ -3203,14 +3271,17 @@ def register(ctx: Any) -> None:
             ),
             plugin_yaml=Path(__file__).with_name("plugin.yaml"),
         )
-    serve_files_available = (
-        iroh_tools.register_serve_files(ctx, service, blobsd_config)
+    return (
+        _load_tools().register_serve_files(ctx, service, blobsd_config)
         if blobsd_config is not None
         else False
     )
 
+
+def _register_tool_capture_hook(ctx: Any, service: ChannelService) -> None:
+    """Observer-only ``pre_tool_call`` hook: keep full args for a later line."""
+
     def _remember_tool_call(**kwargs: Any) -> None:
-        """Observer-only ``pre_tool_call`` hook: keep full args for a later line."""
         try:
             service.remember_tool_call(
                 kwargs.get("session_id", ""),
@@ -3234,6 +3305,17 @@ def register(ctx: Any) -> None:
                 type(exc).__name__,
             )
 
+
+def _register_platform(
+    ctx: Any,
+    service: ChannelService,
+    ui_available: bool,
+    serve_files_available: bool,
+) -> None:
+    from gateway.config import Platform
+    from gateway.platforms.base import BasePlatformAdapter, SendResult
+    from gateway.platforms.event import MessageEvent
+
     def _adapter_factory(config: Any) -> Any:
         # Hermes only accepts the platform name after ctx.register_platform has
         # added it to the platform registry, so construct it when the adapter is
@@ -3256,7 +3338,7 @@ def register(ctx: Any) -> None:
         "platform_hint": _platform_hint(
             ui_available,
             serve_files_available,
-            str(getattr(blobsd_config, "files_dir", "") or "") or None,
+            str(getattr(service.blobsd_config, "files_dir", "") or "") or None,
         ),
         "max_message_length": 0,
         "emoji": "\U0001f517",
@@ -3274,6 +3356,9 @@ def register(ctx: Any) -> None:
     if "supports_async_delivery" in known:
         kwargs["supports_async_delivery"] = False
     ctx.register_platform(**kwargs)
+
+
+def _register_commands(ctx: Any, service: ChannelService) -> None:
 
     def _command_handler(
         handler: Callable[[ChannelService, str], Any],

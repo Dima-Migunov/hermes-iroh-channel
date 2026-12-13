@@ -641,6 +641,18 @@ class Allowlist:
             len(current),
         )
 
+    def _apply_file_entries(
+        self,
+        entries: frozenset[str],
+        *,
+        was_loaded: bool,
+        previous: frozenset[str],
+    ) -> None:
+        """Install reloaded entries and audit them only after a first load."""
+        self._file_entries = entries
+        if was_loaded:
+            self._audit_reload(previous, entries)
+
     def _reload_if_changed(self) -> None:
         stamp = self._file_stamp_now()
         if self._loaded and stamp == self._file_stamp:
@@ -651,9 +663,9 @@ class Allowlist:
         self._file_stamp = stamp
         self._file_unsafe = None
         if stamp is None:
-            self._file_entries = frozenset()
-            if was_loaded:
-                self._audit_reload(previous, self._file_entries)
+            self._apply_file_entries(
+                frozenset(), was_loaded=was_loaded, previous=previous
+            )
             return
         try:
             raw = _read_safe_bytes(
@@ -668,9 +680,9 @@ class Allowlist:
                 self.path,
                 exc,
             )
-            self._file_entries = frozenset()
-            if was_loaded:
-                self._audit_reload(previous, self._file_entries)
+            self._apply_file_entries(
+                frozenset(), was_loaded=was_loaded, previous=previous
+            )
             return
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -680,9 +692,9 @@ class Allowlist:
                 self.path,
                 type(exc).__name__,
             )
-            self._file_entries = frozenset()
-            if was_loaded:
-                self._audit_reload(previous, self._file_entries)
+            self._apply_file_entries(
+                frozenset(), was_loaded=was_loaded, previous=previous
+            )
             return
         entries = payload.get("allowed_node_ids") if isinstance(payload, dict) else None
         if not isinstance(entries, list):
@@ -691,9 +703,9 @@ class Allowlist:
                 "no file entries active",
                 self.path,
             )
-            self._file_entries = frozenset()
-            if was_loaded:
-                self._audit_reload(previous, self._file_entries)
+            self._apply_file_entries(
+                frozenset(), was_loaded=was_loaded, previous=previous
+            )
             return
         normalized: set[str] = set()
         invalid = 0
@@ -710,9 +722,9 @@ class Allowlist:
                 self.path,
                 invalid,
             )
-        self._file_entries = frozenset(normalized)
-        if was_loaded:
-            self._audit_reload(previous, self._file_entries)
+        self._apply_file_entries(
+            frozenset(normalized), was_loaded=was_loaded, previous=previous
+        )
 
     def _env_entries(self) -> frozenset[str]:
         raw = self._env_reader() or ""
@@ -915,22 +927,23 @@ def ui_tool_frame(
     return None if built is None else built[0]
 
 
-def tool_wait_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
+def _ui_control_frame(
+    kind: str, request_id: str, tool_call_id: str, mode: str
+) -> dict:
     return {
-        "type": "tool_wait",
+        "type": kind,
         "request_id": request_id,
         "tool_call_id": tool_call_id,
         "mode": mode,
     }
+
+
+def tool_wait_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
+    return _ui_control_frame("tool_wait", request_id, tool_call_id, mode)
 
 
 def tool_result_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
-    return {
-        "type": "tool_result",
-        "request_id": request_id,
-        "tool_call_id": tool_call_id,
-        "mode": mode,
-    }
+    return _ui_control_frame("tool_result", request_id, tool_call_id, mode)
 
 
 def _valid_file_ref_name(name: Any) -> bool:
@@ -1012,21 +1025,47 @@ def validate_file_ref(frame: Any) -> bool:
     return True
 
 
-def parse_file_ref(raw: bytes) -> Optional[dict]:
-    """Parse one `file_ref` line; None on malformed/oversized (turn unaffected)."""
-    if len(raw) > MAX_FILE_REF_BYTES:
-        return None
+def _decode_json_object(
+    raw: bytes,
+    *,
+    limit: int,
+    what: str,
+    code: str = ERR_INVALID_PROMPT,
+    object_error: str = "",
+) -> dict:
+    """Decode one bounded JSON line that must be an object.
+
+    Size, encoding, line-strip, JSON and object-shape errors all become a
+    ``PromptError``; parsers that tolerate garbage catch it and return their
+    empty value. ``object_error`` overrides the non-object message where a
+    caller's existing wording differs from ``<what> must be a JSON object``.
+    """
+    if len(raw) > limit:
+        raise PromptError(ERR_PROMPT_TOO_LARGE, f"{what} exceeds the size limit")
     try:
         text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    except UnicodeDecodeError as exc:
+        raise PromptError(code, f"{what} is not valid UTF-8") from exc
     if text.endswith("\n"):
         text = text[:-1]
     if text.endswith("\r"):
         text = text[:-1]
     try:
         payload = json.loads(text)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as exc:
+        raise PromptError(code, f"{what} is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise PromptError(code, object_error or f"{what} must be a JSON object")
+    return payload
+
+
+def parse_file_ref(raw: bytes) -> Optional[dict]:
+    """Parse one `file_ref` line; None on malformed/oversized (turn unaffected)."""
+    try:
+        payload = _decode_json_object(
+            raw, limit=MAX_FILE_REF_BYTES, what="file_ref"
+        )
+    except PromptError:
         return None
     if not validate_file_ref(payload):
         return None
@@ -1036,21 +1075,13 @@ def parse_file_ref(raw: bytes) -> Optional[dict]:
 
 def parse_ui_response(raw: bytes) -> Optional[dict]:
     """Parse one client ``ui_response`` control frame; None when malformed."""
-    if len(raw) > MAX_UI_FRAME_BYTES:
-        return None
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
+        payload = _decode_json_object(
+            raw, limit=MAX_UI_FRAME_BYTES, what="ui response"
+        )
+    except PromptError:
         return None
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.endswith("\r"):
-        text = text[:-1]
-    try:
-        payload = json.loads(text)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(payload, dict) or payload.get("type") != "ui_response":
+    if payload.get("type") != "ui_response":
         return None
     request_id = payload.get("request_id")
     tool_call_id = payload.get("tool_call_id")
@@ -1249,21 +1280,13 @@ def parse_hello(
     models: bool = False,
     session_delete: bool = False,
 ) -> dict:
-    if len(raw) > MAX_PROMPT_BYTES:
-        raise PromptError(ERR_PROMPT_TOO_LARGE, "hello exceeds the size limit")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PromptError(ERR_INVALID_PROMPT, "hello is not valid UTF-8") from exc
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.endswith("\r"):
-        text = text[:-1]
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise PromptError(ERR_INVALID_PROMPT, "hello is not valid JSON") from exc
-    if not isinstance(payload, dict) or payload.get("type") != "hello":
+    payload = _decode_json_object(
+        raw,
+        limit=MAX_PROMPT_BYTES,
+        what="hello",
+        object_error='hello type must be "hello"',
+    )
+    if payload.get("type") != "hello":
         raise PromptError(ERR_INVALID_PROMPT, 'hello type must be "hello"')
     protocol = payload.get("protocol")
     if type(protocol) is not int or protocol != HELLO_PROTOCOL:
@@ -1286,32 +1309,17 @@ def parse_hello(
 def hello_requests_commands(raw: bytes) -> bool:
     """True when a protocol-3 hello opts in to the command catalog."""
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
+        payload = _decode_json_object(raw, limit=MAX_PROMPT_BYTES, what="hello")
+    except PromptError:
         return False
-    text = text.rstrip("\r\n")
-    try:
-        payload = json.loads(text)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(payload, dict) and payload.get("commands") is True
+    return payload.get("commands") is True
 
 
 def parse_hello_client_features(raw: bytes) -> tuple[str, ...]:
     """Features a protocol-3 client advertises in its hello; unknown ignored."""
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return ()
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.endswith("\r"):
-        text = text[:-1]
-    try:
-        payload = json.loads(text)
-    except (ValueError, RecursionError):
-        return ()
-    if not isinstance(payload, dict):
+        payload = _decode_json_object(raw, limit=MAX_PROMPT_BYTES, what="hello")
+    except PromptError:
         return ()
     value = payload.get("features")
     if not isinstance(value, list):
@@ -1405,30 +1413,9 @@ def _parse_session_id(payload: dict) -> str:
 
 def parse_models_request(raw: bytes) -> Optional[str]:
     """Session id for a `models` request, or None when the frame is not one."""
-    if len(raw) > MAX_PROMPT_BYTES:
-        raise PromptError(
-            ERR_PROMPT_TOO_LARGE, "models request exceeds the size limit"
-        )
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PromptError(
-            ERR_INVALID_PROMPT, "models request is not valid UTF-8"
-        ) from exc
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.endswith("\r"):
-        text = text[:-1]
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise PromptError(
-            ERR_INVALID_PROMPT, "models request is not valid JSON"
-        ) from exc
-    if not isinstance(payload, dict):
-        raise PromptError(
-            ERR_INVALID_PROMPT, "models request must be a JSON object"
-        )
+    payload = _decode_json_object(
+        raw, limit=MAX_PROMPT_BYTES, what="models request"
+    )
     if payload.get("type") != "models":
         return None
     return _parse_session_id(payload)
@@ -1440,30 +1427,9 @@ def parse_delete_request(raw: bytes) -> Optional[str]:
     Unlike a prompt or `models`, the session id is required: there is no
     default conversation to delete.
     """
-    if len(raw) > MAX_PROMPT_BYTES:
-        raise PromptError(
-            ERR_PROMPT_TOO_LARGE, "delete session request exceeds the size limit"
-        )
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PromptError(
-            ERR_INVALID_PROMPT, "delete session request is not valid UTF-8"
-        ) from exc
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.endswith("\r"):
-        text = text[:-1]
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise PromptError(
-            ERR_INVALID_PROMPT, "delete session request is not valid JSON"
-        ) from exc
-    if not isinstance(payload, dict):
-        raise PromptError(
-            ERR_INVALID_PROMPT, "delete session request must be a JSON object"
-        )
+    payload = _decode_json_object(
+        raw, limit=MAX_PROMPT_BYTES, what="delete session request"
+    )
     if payload.get("type") != "delete_session":
         return None
     session_id = payload.get("session_id")
@@ -1478,22 +1444,9 @@ def parse_delete_request(raw: bytes) -> Optional[str]:
 
 
 def parse_prompt(raw: bytes) -> Prompt:
-    if len(raw) > MAX_PROMPT_BYTES:
-        raise PromptError(ERR_PROMPT_TOO_LARGE, "prompt exceeds the size limit")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PromptError(ERR_INVALID_PROMPT, "prompt is not valid UTF-8") from exc
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.endswith("\r"):
-        text = text[:-1]
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        raise PromptError(ERR_INVALID_PROMPT, "prompt is not valid JSON") from exc
-    if not isinstance(payload, dict):
-        raise PromptError(ERR_INVALID_PROMPT, "prompt must be a JSON object")
+    payload = _decode_json_object(
+        raw, limit=MAX_PROMPT_BYTES, what="prompt"
+    )
     if payload.get("type") != "prompt":
         raise PromptError(ERR_INVALID_PROMPT, 'prompt type must be "prompt"')
     attachments = (
@@ -1580,21 +1533,6 @@ async def read_attachment_line(
     )
 
 
-async def finish_attachment_upload(
-    reader: LineReader,
-    deadline: float,
-    *,
-    idle_timeout: float = ATTACHMENT_IDLE_TIMEOUT,
-) -> None:
-    # Protocol 3: after the complete attachment set, the client may send
-    # correlated ui_response control frames on the same stream; do not require
-    # EOF. Trailing garbage is handled by the control reader (unknown frames
-    # are ignored); unknown/invalid attachments are still rejected above.
-    remaining = deadline - asyncio.get_running_loop().time()
-    if remaining <= 0:
-        raise PromptError(ERR_TIMEOUT, "attachment upload deadline exceeded")
-
-
 def parse_attachment_chunk(raw: bytes) -> tuple[str, bytes]:
     if raw.endswith(b"\n"):
         raw = raw[:-1]
@@ -1647,7 +1585,10 @@ async def assemble_attachments(
         buffer.extend(data)
         if len(buffer) == by_id[attachment_id].size:
             completed.add(attachment_id)
-    await finish_attachment_upload(reader, deadline)
+    # Protocol 3: after the complete attachment set, the client may send
+    # correlated ui_response control frames on the same stream, so no EOF is
+    # required here. Trailing garbage is handled by the control reader
+    # (unknown frames are ignored); unknown/invalid chunks are rejected above.
     return tuple(
         AttachmentData(metadata=item, data=bytes(buffers.pop(item.id)))
         for item in attachments
@@ -1909,37 +1850,30 @@ class StreamSession:
         self, request_id: str, tool_call_id: str, mode: str
     ) -> bool:
         """Announce one pending UI call; non-terminal and bounded."""
-        if not self._can_write():
-            return False
-        if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
-            return False
-        encoded = encode_frame(
-            tool_wait_frame(request_id, tool_call_id, mode)
+        return await self._emit_ui_control(
+            "tool_wait", request_id, tool_call_id, mode
         )
-        if len(encoded) > MAX_UI_FRAME_BYTES:
-            return False
-        await self._write(
-            tool_wait_frame(request_id, tool_call_id, mode), encoded=encoded
-        )
-        return not self.cancelled
 
     async def emit_tool_result(
         self, request_id: str, tool_call_id: str, mode: str
     ) -> bool:
         """Confirm one accepted UI response; non-terminal and bounded."""
+        return await self._emit_ui_control(
+            "tool_result", request_id, tool_call_id, mode
+        )
+
+    async def _emit_ui_control(
+        self, kind: str, request_id: str, tool_call_id: str, mode: str
+    ) -> bool:
         if not self._can_write():
             return False
         if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
             return False
-        encoded = encode_frame(
-            tool_result_frame(request_id, tool_call_id, mode)
-        )
+        frame = _ui_control_frame(kind, request_id, tool_call_id, mode)
+        encoded = encode_frame(frame)
         if len(encoded) > MAX_UI_FRAME_BYTES:
             return False
-        await self._write(
-            tool_result_frame(request_id, tool_call_id, mode),
-            encoded=encoded,
-        )
+        await self._write(frame, encoded=encoded)
         return not self.cancelled
 
     async def finish(self, metadata: Optional[dict] = None) -> None:
@@ -2555,11 +2489,24 @@ class ChannelServer:
         self._log_rejection(ERR_UNAUTHORIZED, node_id=remote_id)
         return False
 
-    def _record_prompt_attempt(self, remote_id: str) -> bool:
+    def _trim_prompt_window(self, remote_id: str) -> Optional[deque[float]]:
+        """Drop expired timestamps; forget a node whose window is now empty."""
+        window = self._node_prompt_times.get(remote_id)
+        if window is None:
+            return None
         now = time.monotonic()
-        window = self._node_prompt_times.setdefault(remote_id, deque())
         while window and now - window[0] >= PROMPT_RATE_WINDOW:
             window.popleft()
+        if not window:
+            self._node_prompt_times.pop(remote_id, None)
+            return None
+        return window
+
+    def _record_prompt_attempt(self, remote_id: str) -> bool:
+        now = time.monotonic()
+        window = self._trim_prompt_window(remote_id)
+        if window is None:
+            window = self._node_prompt_times[remote_id] = deque()
         window.append(now)
         if len(window) > self.max_prompts_per_minute:
             self._log_rejection(ERR_RATE_LIMITED, node_id=remote_id)
@@ -2582,11 +2529,7 @@ class ChannelServer:
         if frame is None:
             await self._send_error(send, ERR_MODEL_CATALOG_UNAVAILABLE)
             return
-        try:
-            await send.write_all(encode_frame(frame))
-            await send.finish()
-        except Exception:
-            pass
+        await self._send_final(send, frame)
 
     async def _serve_session_delete(
         self, send: Any, remote_id: str, session_id: str
@@ -2619,11 +2562,7 @@ class ChannelServer:
             "session_id": session_id,
             "deleted": deleted,
         }
-        try:
-            await send.write_all(encode_frame(frame))
-            await send.finish()
-        except Exception:
-            pass
+        await self._send_final(send, frame)
 
     async def _serve_stream(
         self, bi_stream: Any, remote_id: str, connection_state: Any = None
@@ -2670,11 +2609,7 @@ class ChannelServer:
                 self._drop_blobs_out_client(remote_id, connection_state["key"])
             else:
                 self._drop_blobs_out_client(remote_id, 0)
-            try:
-                await send.write_all(encode_frame(hello))
-                await send.finish()
-            except Exception:
-                pass
+            await self._send_final(send, hello)
             return
         try:
             model_session_id = parse_models_request(raw)
@@ -2697,6 +2632,8 @@ class ChannelServer:
         except PromptError as exc:
             await self._send_error(send, exc.code)
             return
+        # Re-check after the handshake read: a peer revoked while its hello was
+        # in flight must not get a prompt served.
         if not self._authorize_stream(remote_id):
             await self._send_error(send, ERR_UNAUTHORIZED)
             return
@@ -2784,6 +2721,7 @@ class ChannelServer:
         finally:
             if self._sessions.get(chat_id) is session:
                 self._sessions.pop(chat_id, None)
+            self._trim_prompt_window(session.node_id)
             if not session.terminal:
                 session.cancel()
                 # No terminal frame was written: FIN the send side so the
@@ -2909,9 +2847,14 @@ class ChannelServer:
             await session.fail(ERR_INTERNAL)
 
     @staticmethod
-    async def _send_error(send: Any, code: str) -> None:
+    async def _send_final(send: Any, frame: dict) -> None:
+        """Write one final frame and finish; a broken stream stays silent."""
         try:
-            await send.write_all(encode_frame(error_frame(code)))
+            await send.write_all(encode_frame(frame))
             await send.finish()
         except Exception:
             pass
+
+    @staticmethod
+    async def _send_error(send: Any, code: str) -> None:
+        await ChannelServer._send_final(send, error_frame(code))

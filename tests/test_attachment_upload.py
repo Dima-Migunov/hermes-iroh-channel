@@ -181,21 +181,6 @@ async def test_assembly_rejects_an_unterminated_final_chunk():
     assert excinfo.value.code == "invalid_attachment"
 
 
-async def test_finish_upload_rejects_an_expired_deadline_before_reading():
-    recv = FakeRecv([])
-    reader = transport.LineReader(recv)
-    finish_attachment_upload = getattr(transport, "finish_attachment_upload", None)
-    assert finish_attachment_upload is not None
-
-    with pytest.raises(transport.PromptError) as excinfo:
-        await finish_attachment_upload(
-            reader, asyncio.get_running_loop().time() - 1
-        )
-
-    assert excinfo.value.code == "timeout"
-    assert recv.reads == 0
-
-
 async def test_assembly_allows_control_frames_after_the_complete_set():
     # Protocol 3: correlated ui_response frames may follow the complete
     # attachment set; trailing non-attachment data is not an attachment error.

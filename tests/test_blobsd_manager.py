@@ -421,6 +421,33 @@ def test_managed_log_rotates_at_spawn(tmp_path):
     assert (managed / "blobsd.log.1").exists()
 
 
+def test_write_log_rotates_on_size_and_keeps_one_generation(tmp_path, monkeypatch):
+    manager = make_manager(
+        tmp_path, tmp_path / "root", tmp_path / "state" / "blobsd.sock",
+        write_fake_binary(tmp_path),
+    )
+    monkeypatch.setattr(blobsd_manager, "LOG_MAX_BYTES", 2048)
+    managed = tmp_path / "state" / "blobsd"
+    lines = [f"line {index:03d} ticket={'T' * 40}\n" for index in range(120)]
+
+    for line in lines:
+        manager._write_log(manager._redact(line))
+
+    log = managed / "blobsd.log"
+    rotated = managed / "blobsd.log.1"
+    assert rotated.exists(), "the log must rotate while the sidecar keeps running"
+    assert log.stat().st_size <= blobsd_manager.LOG_MAX_BYTES
+    assert rotated.stat().st_size <= blobsd_manager.LOG_MAX_BYTES
+
+    # Rotating before the oversized line keeps every line, in order.
+    written = (rotated.read_text() + log.read_text()).splitlines()
+    assert written == [
+        line.replace("T" * 40, "<redacted>").rstrip("\n") for line in lines
+    ]
+    for path in (rotated, log):
+        assert "T" * 40 not in path.read_text()
+
+
 @pytest.mark.asyncio
 async def test_unknown_occupied_socket_is_not_clobbered(tmp_path):
     import socket

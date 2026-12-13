@@ -517,6 +517,8 @@ class BlobsdManager:
             )
         self._info: dict = {}
         self._fatal = False
+        # Bytes in the current private log; None until read from stat().
+        self._log_bytes: Optional[int] = None
 
     # -- public state ------------------------------------------------------
 
@@ -758,7 +760,8 @@ class BlobsdManager:
         key_path = self.managed_dir / KEY_FILE
         store_dir = self.managed_dir / STORE_DIR
         socket_path = Path(self.config.socket_path)
-        self._rotate_log()
+        if self._log_size() > LOG_MAX_BYTES:
+            self._rotate_log()
         env = {
             "PATH": self._env.get("PATH", "/usr/bin:/bin"),
             "HOME": self._env.get("HOME", ""),
@@ -1013,20 +1016,29 @@ class BlobsdManager:
     def _log_path(self) -> Path:
         return self.managed_dir / LOG_FILE
 
+    def _log_size(self) -> int:
+        """Current log size, initialised once from the file on disk."""
+        if self._log_bytes is None:
+            try:
+                self._log_bytes = self._log_path().stat().st_size
+            except OSError:
+                self._log_bytes = 0
+        return self._log_bytes
+
     def _rotate_log(self) -> None:
-        log_path = self._log_path()
+        """Move the current log to its single previous generation."""
         try:
-            if log_path.stat().st_size <= LOG_MAX_BYTES:
-                return
-        except OSError:
-            return
-        try:
-            os.replace(log_path, log_path.with_suffix(".log.1"))
+            os.replace(self._log_path(), self._log_path().with_suffix(".log.1"))
         except OSError:
             pass
+        self._log_bytes = 0
 
     def _write_log(self, text: str) -> None:
         self.managed_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        chunk = text.encode("utf-8", "replace")
+        # Rotate before the oversized line so no output is lost.
+        if self._log_size() + len(chunk) > LOG_MAX_BYTES:
+            self._rotate_log()
         fd = os.open(
             self._log_path(),
             os.O_CREAT | os.O_APPEND | os.O_WRONLY,
@@ -1034,7 +1046,7 @@ class BlobsdManager:
         )
         try:
             os.chmod(self._log_path(), 0o600)
-            os.write(fd, text.encode("utf-8", "replace"))
+            self._log_bytes += os.write(fd, chunk)
         finally:
             os.close(fd)
 

@@ -15,6 +15,7 @@ import asyncio
 import json
 import mimetypes
 import os
+import secrets
 import socket
 import stat
 from dataclasses import dataclass
@@ -270,8 +271,6 @@ def guess_mime(name: str) -> str:
 # ---------------------------------------------------------------------------
 # serve_files tool implementation
 # ---------------------------------------------------------------------------
-
-import secrets
 
 
 def _failure(message: str, name: Optional[str] = None) -> str:

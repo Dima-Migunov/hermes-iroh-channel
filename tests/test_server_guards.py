@@ -1047,3 +1047,59 @@ async def test_per_node_prompt_rate_limit_is_per_node(tmp_path, caplog):
     await server._serve_stream(other, NODE_B)
     assert other.frames()[-1] == {"type": "done"}
     assert invoked == ["one", "three"]
+
+
+async def test_prompt_rate_windows_are_dropped_when_their_streams_end(
+    tmp_path, monkeypatch
+):
+    server = make_server(
+        tmp_path, allow_ids=(NODE_A, NODE_B), max_prompts_per_minute=5
+    )
+
+    async def handler(session, text):
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    for node in (NODE_A, NODE_B):
+        await server._serve_stream(FakeBi(prompt_bytes()), node)
+    assert set(server._node_prompt_times) == {NODE_A, NODE_B}
+
+    # Once every timestamp is outside the window, ending the stream forgets
+    # the node instead of keeping an empty deque for the gateway's lifetime.
+    monkeypatch.setattr(transport, "PROMPT_RATE_WINDOW", 0.0)
+    for node in (NODE_A, NODE_B):
+        await server._serve_stream(FakeBi(prompt_bytes()), node)
+
+    assert server._node_prompt_times == {}
+
+
+async def test_pruning_another_node_keeps_a_live_window_limited(
+    tmp_path, monkeypatch
+):
+    server = make_server(
+        tmp_path, allow_ids=(NODE_A, NODE_B), max_prompts_per_minute=1
+    )
+    invoked: list[str] = []
+
+    async def handler(session, text):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    await server._serve_stream(FakeBi(prompt_bytes("one")), NODE_A)
+
+    # Node B's window is expired and pruned at stream end; node A's single
+    # timestamp is still inside the restored window and must keep counting.
+    monkeypatch.setattr(transport, "PROMPT_RATE_WINDOW", 0.0)
+    await server._serve_stream(FakeBi(prompt_bytes("two")), NODE_B)
+    assert NODE_B not in server._node_prompt_times
+    monkeypatch.setattr(transport, "PROMPT_RATE_WINDOW", 60.0)
+
+    limited = FakeBi(prompt_bytes("three"))
+    await server._serve_stream(limited, NODE_A)
+
+    assert limited.frames() == [
+        {"type": "error", "message": transport.ERR_RATE_LIMITED}
+    ]
+    assert invoked == ["one", "two"]
+    assert len(server._node_prompt_times[NODE_A]) == 2
