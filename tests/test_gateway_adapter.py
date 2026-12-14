@@ -1365,7 +1365,7 @@ def test_remember_tool_call_rejects_non_finite_float_mapping():
 def test_pending_tool_calls_drop_expired_queues(monkeypatch):
     service = gateway_adapter.ChannelService()
     service.remember_tool_call("hermes-s1", "call_old", "web_search", {"query": QUERY})
-    monkeypatch.setattr(gateway_adapter, "TOOL_PENDING_TTL", -1.0)
+    monkeypatch.setattr("hermes_channel_common.tool_stream.TOOL_PENDING_TTL", -1.0)
 
     assert service.pending_tool_calls("hermes-s1") == []
     assert service._pending_tools == {}
@@ -1374,13 +1374,15 @@ def test_pending_tool_calls_drop_expired_queues(monkeypatch):
 def test_history_tool_calls_reparses_only_after_a_change(monkeypatch):
     service = gateway_adapter.ChannelService()
     calls = []
-    original = gateway_adapter._recent_tool_calls
+    import hermes_channel_common.tool_stream as tool_stream
 
-    def counting(messages):
+    original = tool_stream.recent_tool_calls
+
+    def counting(messages, tool_prefix=""):
         calls.append(messages)
-        return original(messages)
+        return original(messages, tool_prefix)
 
-    monkeypatch.setattr(gateway_adapter, "_recent_tool_calls", counting)
+    monkeypatch.setattr(tool_stream, "recent_tool_calls", counting)
     messages = [{"role": "user", "content": "go"}]
 
     first = service.history_tool_calls("chat", messages)

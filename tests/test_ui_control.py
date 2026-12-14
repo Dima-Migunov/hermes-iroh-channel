@@ -503,7 +503,7 @@ async def test_wait_ui_call_returns_answer_and_emits_lifecycle_frames(tmp_path):
 async def test_wait_ui_call_timeout_returns_bounded_result(tmp_path, monkeypatch):
     import gateway_adapter
 
-    monkeypatch.setattr(gateway_adapter, "UI_PENDING_TIMEOUT", 0.01)
+    monkeypatch.setattr("hermes_channel_common.ui_sessions.UI_PENDING_TIMEOUT", 0.01)
     service = _service(tmp_path)
     session = _FakeUISession()
     service.bind_ui_session(session)

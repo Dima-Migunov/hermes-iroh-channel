@@ -48,11 +48,11 @@ This repository is the plugin directory: install it with
 
 | Path | Purpose |
 | --- | --- |
-| `plugin.yaml` | Hermes manifest (`kind: platform`, name `iroh-channel`) |
+| `plugin.yaml` | Hermes manifest (`kind: platform`, name `iroh-channel`); requires the `hermes-channel-common` library plugin |
 | `pyproject.toml` | Dependency declaration (`iroh>=1.2,<2`) and test extra |
 | `__init__.py` | Import-light entry point delegating to `gateway_adapter.register` |
 | `transport.py` | Iroh endpoint, node identity, allowlist, frame codec, stream sessions |
-| `gateway_adapter.py` | Hermes platform adapter, response router, slash commands |
+| `gateway_adapter.py` | Thin Iroh platform adapter built on `hermes_channel_common` |
 | `tools.py` | Deferred `present` tool schema, acknowledgement, and registration |
 | `after-install.md` | Post-install steps Hermes shows after the plugin is installed |
 | `tests/` | Unit and loopback integration tests |
@@ -61,6 +61,14 @@ This repository is the plugin directory: install it with
 plain Python environment. Hermes imports live inside `gateway_adapter.register()`.
 
 ## Installation
+
+Install the shared library plugin first; the channel plugin declares it in
+`requires_plugins`, so its package is in the environment when the adapter
+registers:
+
+```bash
+hermes plugins install Dima-Migunov/hermes-channel-common --ref <40-char sha> --yes-deps --enable
+```
 
 ```bash
 # from GitHub
@@ -1317,7 +1325,7 @@ plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **3.7.0** (this plugin) with
+**Matching release pair:** `iroh-channel` **3.7.1** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.17.0**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
 (`ui_contract/manifest.json`, contract version 1, protocol 3) are released

@@ -16,6 +16,13 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_channel_common.names import (
+    OWNED_TOOL_NAMES,
+    UI_TOOL_NAMES,
+    base_tool_name as _base_tool_name,
+    registered_tool_name as _registered_tool_name,
+)
+
 logger = logging.getLogger(__name__)
 
 UI_CONTRACT_DIR = Path(__file__).resolve().parent / "ui_contract"
@@ -25,22 +32,16 @@ UI_CONTRACT_VERSION = "1"
 UI_CONTRACT_MAX_BYTES = 512 * 1024
 PLATFORM_NAME = "iroh"
 TOOL_PREFIX = "iroh_"
-UI_TOOL_NAMES = ("present", "prompt_user", "render_spec")
-OWNED_TOOL_NAMES = frozenset((*UI_TOOL_NAMES, "serve_files"))
 _PREFIXED_TOOL_RE = re.compile(r"`([a-z_]+)`")
 
 
 def registered_tool_name(name: str) -> str:
     """Model-facing name; the wire contract keeps the unprefixed name."""
-    return f"{TOOL_PREFIX}{name}" if name in OWNED_TOOL_NAMES else name
+    return _registered_tool_name(name, TOOL_PREFIX)
 
 
 def base_tool_name(name: str) -> str:
-    if isinstance(name, str) and name.startswith(TOOL_PREFIX):
-        candidate = name[len(TOOL_PREFIX):]
-        if candidate in OWNED_TOOL_NAMES:
-            return candidate
-    return name
+    return _base_tool_name(name, TOOL_PREFIX)
 
 
 def _prefixed_guidance(text: str) -> str:
