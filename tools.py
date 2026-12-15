@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_channel_common import results
 from hermes_channel_common.names import (
     OWNED_TOOL_NAMES,
     UI_TOOL_NAMES,
@@ -145,14 +146,21 @@ def ui_guidance() -> str:
     return _prefixed_guidance(contract["guidance"])
 
 
+# Fire-and-forget present tasks stay referenced until they finish; the loop
+# only keeps a weak reference, so an unreferenced task can be collected.
+_present_tasks: set[asyncio.Task] = set()
+
+
 def _present(args: dict, **kwargs: Any) -> str:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
     if loop is not None and isinstance(args, dict):
-        loop.create_task(_get_service().present_ui(dict(args), kwargs))
-    return '{"ok":true,"status":"presented"}'
+        task = loop.create_task(_get_service().present_ui(dict(args), kwargs))
+        _present_tasks.add(task)
+        task.add_done_callback(_present_tasks.discard)
+    return results.ok(status="presented")
 
 
 async def _prompt_user(args: dict, **kwargs: Any) -> str:

@@ -156,7 +156,13 @@ class _CancelDuringWrite(_Send):
 @pytest.mark.asyncio
 async def test_emit_file_ref_succeeds_once_the_frame_is_written():
     send = _CancelDuringWrite()
-    sess = transport.StreamSession(send, node_id="n", session_id="s", chat_id="c")
+    sess = transport.StreamSession(
+        send,
+        node_id="n",
+        session_id="s",
+        chat_id="c",
+        negotiated_features=frozenset({"generative-ui"}),
+    )
     send.session = sess
     sess.blobs_out_negotiated = True
     await sess.start()
@@ -204,7 +210,13 @@ def test_emit_file_ref_from_a_worker_loop_runs_on_the_session_loop():
 @pytest.mark.asyncio
 async def test_emit_file_ref_ordering_gating_uniqueness():
     send = _Send()
-    sess = transport.StreamSession(send, node_id="n", session_id="s", chat_id="c")
+    sess = transport.StreamSession(
+        send,
+        node_id="n",
+        session_id="s",
+        chat_id="c",
+        negotiated_features=frozenset({"generative-ui"}),
+    )
 
     # not negotiated → refused
     assert await sess.emit_file_ref(frame_id="a", tool_call_id="t", name="n", mime="m", size=1, ticket="x") is False

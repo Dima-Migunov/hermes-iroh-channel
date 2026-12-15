@@ -351,6 +351,17 @@ async def test_extra_attachment_after_completion_is_ignored_control_frame(tmp_pa
         "response_type": "answer",
         "payload": {"value": "yes"},
     }
+    hello = FakeBi(
+        json.dumps(
+            {
+                "type": "hello",
+                "protocol": 3,
+                "features": ["ui-control"],
+            }
+        ).encode()
+        + b"\n"
+    )
+    await server._serve_stream(hello, NODE_A)
     bi = FakeBi(
         attachment_prompt_bytes()
         + attachment_chunk_bytes()

@@ -297,6 +297,7 @@ class ChannelService:
             clarify_gateway=lambda: _gateway_clarify(),
             debug=_debug,
             binder=lambda arguments, name: _bound_tool_arguments(arguments, name),
+            router_buffer_lines=False,
         )
         self.blobsd_config: Any = None
         self.blobsd_manager: Any = None
@@ -851,12 +852,6 @@ def build_prompt_handler(
         hermes_session_id = _hermes_session_id(adapter, source)
         service.bind_ui_session(session, hermes_session_id)
 
-        async def _flush_before_fail(message: str) -> str | None:
-            if message not in (transport.ERR_INTERNAL, transport.ERR_TIMEOUT):
-                return None
-            return service.router.flush(session.chat_id)
-
-        session.before_fail = _flush_before_fail
         try:
             await adapter.handle_message(event)
             # Some Hermes versions assign the durable session id while handling

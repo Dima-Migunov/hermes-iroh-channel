@@ -37,14 +37,25 @@ def test_exact_frame_bytes(frame, expected):
     assert transport.encode_frame(frame) == expected
 
 
+def _valid_metadata(**overrides) -> dict:
+    metadata = {
+        "schema": 1,
+        "generated_at": "2026-12-13T00:00:00.000Z",
+        "latency_ms": 12,
+    }
+    metadata.update(overrides)
+    return metadata
+
+
 def test_done_frame_with_metadata_is_attached():
-    metadata = {"schema": 1, "latency_ms": 12}
+    metadata = _valid_metadata()
 
     frame = transport.done_frame(metadata)
 
     assert frame == {"type": "done", "metadata": metadata}
     assert transport.encode_frame(frame) == (
-        b'{"type":"done","metadata":{"schema":1,"latency_ms":12}}\n'
+        b'{"type":"done","metadata":{"schema":1,'
+        b'"generated_at":"2026-12-13T00:00:00.000Z","latency_ms":12}}\n'
     )
 
 
@@ -56,6 +67,15 @@ def test_done_frame_with_metadata_is_attached():
         {"unserializable": object()},
         {"infinite": float("inf")},
         {"nan": float("nan")},
+        _valid_metadata(schema="1"),
+        _valid_metadata(schema=True),
+        _valid_metadata(generated_at="not-a-time"),
+        _valid_metadata(generated_at="2026-12-13T00:00:00.000+03:00"),
+        _valid_metadata(generated_at=5),
+        _valid_metadata(latency_ms=-1),
+        _valid_metadata(latency_ms=True),
+        _valid_metadata(latency_ms="12"),
+        _valid_metadata(extra=object()),
     ],
 )
 def test_done_frame_omits_unusable_metadata(metadata):
@@ -63,13 +83,15 @@ def test_done_frame_omits_unusable_metadata(metadata):
 
 
 def test_done_frame_accepts_metadata_at_the_size_bound():
-    empty = {"blob": ""}
+    base = _valid_metadata(blob="")
     overhead = len(
         json.dumps(
-            empty, ensure_ascii=False, separators=(",", ":")
+            base, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
     )
-    metadata = {"blob": "x" * (transport.MAX_METADATA_BYTES - overhead)}
+    metadata = _valid_metadata(
+        blob="x" * (transport.MAX_METADATA_BYTES - overhead)
+    )
     encoded = json.dumps(
         metadata, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
@@ -82,7 +104,7 @@ def test_done_frame_accepts_metadata_at_the_size_bound():
 
 
 def test_done_frame_drops_metadata_over_the_size_bound():
-    metadata = {"blob": "x" * transport.MAX_METADATA_BYTES}
+    metadata = _valid_metadata(blob="x" * transport.MAX_METADATA_BYTES)
 
     assert transport.done_frame(metadata) == {"type": "done"}
 

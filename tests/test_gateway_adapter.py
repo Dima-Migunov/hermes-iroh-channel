@@ -646,13 +646,21 @@ def allow_node_allowlist(tmp_path) -> transport.Allowlist:
     )
 
 
-def make_session(tmp_path, node_id: str = NODE_A, session_id: str = "default"):
+def make_session(
+    tmp_path,
+    node_id: str = NODE_A,
+    session_id: str = "default",
+    negotiated_features: frozenset[str] = frozenset(
+        {"generative-ui", "ui-control"}
+    ),
+):
     send = FakeSend()
     session = transport.StreamSession(
         send,
         node_id=node_id,
         session_id=session_id,
         chat_id=transport.make_chat_id(node_id, session_id),
+        negotiated_features=negotiated_features,
     )
     return session, send
 
@@ -1219,7 +1227,23 @@ async def test_raw_file_progress_accepts_common_argument_syntaxes(
     assert frames[1]["arguments"] == {"path": path}
 
 
-async def test_split_progress_line_emits_tool_before_completed_delta(tmp_path):
+async def test_partial_line_is_forwarded_without_waiting_for_newline(tmp_path):
+    adapter, service = make_adapter(tmp_path)
+    session, send = make_session(tmp_path)
+    await register_session(adapter, service, session)
+
+    await adapter.send(session.chat_id, "partial line without newline")
+
+    assert [frame["type"] for frame in send.frames()] == ["start", "delta"]
+    assert send.frames()[1] == {
+        "type": "delta",
+        "content": "partial line without newline",
+    }
+
+
+async def test_split_progress_line_streams_partial_without_waiting_for_newline(
+    tmp_path,
+):
     adapter, service = make_adapter(tmp_path)
     session, send = make_session(tmp_path)
     await register_session(adapter, service, session)
@@ -1229,15 +1253,15 @@ async def test_split_progress_line_emits_tool_before_completed_delta(tmp_path):
     partial = '🔍 Searching the web for "heavy lift project'
 
     await adapter.send(session.chat_id, partial)
-    assert [frame["type"] for frame in send.frames()] == ["start"]
+    assert [frame["type"] for frame in send.frames()] == ["start", "delta"]
 
     await adapter.send(session.chat_id, PROGRESS)
 
     frames = send.frames()
-    assert [frame["type"] for frame in frames] == ["start", "tool", "delta"]
-    assert frames[1]["id"] == "call_1"
-    assert frames[1]["arguments"] == {"query": QUERY}
-    assert frames[2] == {"type": "delta", "content": PROGRESS}
+    assert [frame["type"] for frame in frames] == ["start", "delta", "delta"]
+    assert "".join(
+        frame["content"] for frame in frames if frame["type"] == "delta"
+    ) == PROGRESS
 
 
 async def test_incomplete_progress_line_at_finalization_flushes_without_a_frame(
@@ -1642,19 +1666,15 @@ async def test_final_delivery_with_new_progress_emits_tool_before_delta(tmp_path
     assert frames[2] == {"type": "delta", "content": PROGRESS}
 
 
-async def test_completed_split_progress_repeated_in_final_edit_announces_once(
-    tmp_path,
-):
+async def test_progress_repeated_in_final_edit_announces_once(tmp_path):
     adapter, service = make_adapter(tmp_path)
     session, send = make_session(tmp_path)
     await register_session(adapter, service, session)
     adapter.gateway_runner = FakeRunner(
         {session.chat_id: tool_agent(("call_1", "web_search", {"query": QUERY}))}
     )
-    partial = '🔍 Searching the web for "heavy lift project'
 
-    await adapter.send(session.chat_id, partial)
-    await adapter.edit_message(session.chat_id, "m1", PROGRESS)
+    await adapter.send(session.chat_id, PROGRESS)
     await adapter.edit_message(
         session.chat_id, "m2", PROGRESS, finalize=True
     )
@@ -1772,17 +1792,14 @@ async def test_end_to_end_file_progress_is_ordered_deduplicated_and_session_isol
     )
     read_line = "📖 Reading Справочная система для heavy-lift мор...\n"
     write_line = "✍️ Writing /home/user/Obsidian Vault/Ideas/bi...\n"
-    partial_read = "📖 Reading Справочная система для heavy"
-    partial_write = "✍️ Writing /home/user/Obsidian Vault/Ideas/bi"
     first_content = read_line + write_line
 
-    await adapter.send(first.chat_id, partial_read)
+    await adapter.send(first.chat_id, read_line)
     await adapter.send(second.chat_id, read_line)
-    await adapter.send(first.chat_id, read_line + partial_write)
-    await adapter.send(first.chat_id, read_line + partial_write)
-    await adapter.send(second.chat_id, read_line + partial_write)
-    await adapter.edit_message(first.chat_id, "m1", first_content)
+    await adapter.send(first.chat_id, first_content)
     await adapter.send(second.chat_id, first_content)
+    await adapter.send(first.chat_id, first_content)
+    await adapter.edit_message(first.chat_id, "m1", first_content)
     await adapter.edit_message(second.chat_id, "m2", first_content)
     await adapter.edit_message(first.chat_id, "m1", first_content, finalize=True)
     await adapter.edit_message(second.chat_id, "m2", first_content, finalize=True)
@@ -3031,68 +3048,6 @@ async def test_turn_timeout_flushes_and_releases_router_state(tmp_path, monkeypa
     assert server._sessions == {}
 
 
-async def test_timeout_waits_for_in_progress_failure_terminal(tmp_path, monkeypatch):
-    service = make_service(tmp_path)
-    send = FakeSend()
-    sessions: list[transport.StreamSession] = []
-    flushing = asyncio.Event()
-    release_flush = asyncio.Event()
-    timeout_entered = asyncio.Event()
-    original_fail = transport.StreamSession.fail
-
-    async def observed_fail(session, message):
-        if message == transport.ERR_TIMEOUT:
-            timeout_entered.set()
-        await original_fail(session, message)
-
-    monkeypatch.setattr(transport.StreamSession, "fail", observed_fail)
-
-    async def fail_internally(session, _text):
-        sessions.append(session)
-
-        async def before_fail(_message):
-            flushing.set()
-            await release_flush.wait()
-            return "tail"
-
-        session.before_fail = before_fail
-        await session.fail(transport.ERR_INTERNAL)
-
-    server = transport.ChannelServer(
-        key_store=service.key_store,
-        allowlist=allow_node_allowlist(tmp_path),
-        turn_timeout=0.01,
-        prompt_handler=fail_internally,
-    )
-
-    class FakeRecv:
-        async def read(self, size_limit):
-            return b'{"type":"prompt","session_id":"default","text":"hi"}\n'
-
-    class FakeBi:
-        def recv(self):
-            return FakeRecv()
-
-        def send(self):
-            return send
-
-    serving = asyncio.create_task(server._serve_stream(FakeBi(), NODE_A))
-    await asyncio.wait_for(flushing.wait(), timeout=1)
-    await asyncio.wait_for(timeout_entered.wait(), timeout=1)
-    release_flush.set()
-    await asyncio.wait_for(serving, timeout=1)
-
-    assert send.frames() == [
-        {"type": "start", "session_id": "default"},
-        {"type": "delta", "content": "tail"},
-        {"type": "error", "message": transport.ERR_INTERNAL},
-    ]
-    assert send.closed is True
-    assert sessions[0].terminal is True
-    assert sessions[0].cancelled is False
-    assert server._sessions == {}
-
-
 async def test_timeout_waits_for_in_progress_error_write(tmp_path):
     class BlockingErrorSend(FakeSend):
         def __init__(self) -> None:
@@ -3351,7 +3306,11 @@ async def test_streamed_preview_and_final_edit(tmp_path):
         session.chat_id, "Hel", metadata={"expect_edits": True}
     )
     await adapter.edit_message(session.chat_id, "m1", "Hello")
-    assert [frame["type"] for frame in send.frames()] == ["start"]
+    assert [frame["type"] for frame in send.frames()] == [
+        "start",
+        "delta",
+        "delta",
+    ]
 
     result = await adapter.edit_message(
         session.chat_id, "m1", "Hello world", finalize=True
@@ -3360,6 +3319,8 @@ async def test_streamed_preview_and_final_edit(tmp_path):
     assert result.success is True
     assert [frame["type"] for frame in send.frames()] == [
         "start",
+        "delta",
+        "delta",
         "delta",
         "done",
     ]

@@ -1,0 +1,10 @@
+{"type":"start","session_id":"canonical"}
+{"type":"tool","id":"call-present","name":"present","arguments":{"components":[{"_type":"Text","value":"Hello"}]},"mode":"present"}
+{"type":"delta","content":"Here is your UI."}
+{"type":"tool","id":"call-prompt","name":"prompt_user","arguments":{"question":"Continue?","components":[{"_type":"Text","value":"Continue?"}]},"mode":"prompt_user","request_id":"req-prompt"}
+{"type":"tool_wait","request_id":"req-prompt","tool_call_id":"call-prompt","mode":"prompt_user"}
+{"type":"tool_result","request_id":"req-prompt","tool_call_id":"call-prompt","mode":"prompt_user"}
+{"type":"tool","id":"call-render","name":"render_spec","arguments":{"spec":{"root":"Card"}},"mode":"render_spec","request_id":"req-render"}
+{"type":"tool_wait","request_id":"req-render","tool_call_id":"call-render","mode":"render_spec"}
+{"type":"tool_result","request_id":"req-render","tool_call_id":"call-render","mode":"render_spec"}
+{"type":"done","metadata":{"schema":1,"generated_at":"2026-12-13T00:00:00.000Z","latency_ms":5}}

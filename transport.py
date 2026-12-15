@@ -22,6 +22,7 @@ import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -1104,25 +1105,38 @@ def parse_ui_response(raw: bytes) -> Optional[dict]:
     }
 
 
-def done_frame(metadata: Optional[dict] = None) -> dict:
-    if not metadata:
-        return {"type": "done"}
+def clean_metadata(metadata: Any) -> Optional[dict]:
+    """Validate the recognized ``done`` metadata fields and bound their size."""
+    if not isinstance(metadata, dict):
+        return None
+    if type(metadata.get("schema")) is not int:
+        return None
+    generated_at = metadata.get("generated_at")
+    if not isinstance(generated_at, str) or not generated_at.endswith("Z"):
+        return None
+    try:
+        datetime.fromisoformat(generated_at[:-1] + "+00:00")
+    except ValueError:
+        return None
+    latency_ms = metadata.get("latency_ms")
+    if type(latency_ms) is not int or latency_ms < 0:
+        return None
     try:
         encoded = json.dumps(
             metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
     except (TypeError, ValueError):
-        logger.debug("iroh done metadata is not JSON-encodable; omitting it")
-        return {"type": "done"}
+        return None
     if len(encoded) > MAX_METADATA_BYTES:
-        logger.debug(
-            "iroh done metadata is %d bytes, over the %d-byte limit; "
-            "omitting it",
-            len(encoded),
-            MAX_METADATA_BYTES,
-        )
+        return None
+    return metadata
+
+
+def done_frame(metadata: Optional[dict] = None) -> dict:
+    cleaned = clean_metadata(metadata) if metadata is not None else None
+    if cleaned is None:
         return {"type": "done"}
-    return {"type": "done", "metadata": metadata}
+    return {"type": "done", "metadata": cleaned}
 
 
 def error_frame(message: str) -> dict:
@@ -1642,6 +1656,7 @@ class StreamSession:
         chat_id: str,
         max_delta_bytes: int = MAX_DELTA_BYTES,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        negotiated_features: frozenset[str] = frozenset(),
     ) -> None:
         if max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be positive")
@@ -1654,6 +1669,7 @@ class StreamSession:
         self.chat_id = chat_id
         self.max_delta_bytes = max_delta_bytes
         self.max_response_bytes = max_response_bytes
+        self.negotiated_features = frozenset(negotiated_features)
         self.finished = asyncio.Event()
         self.started = False
         self.terminal = False
@@ -1672,9 +1688,6 @@ class StreamSession:
         # `blobs-out` negotiated mutually at hello time for this stream.
         self.blobs_out_negotiated = False
         self.started_monotonic = time.monotonic()
-        self.before_fail: Optional[
-            Callable[[str], Awaitable[Optional[str]]]
-        ] = None
 
     def _can_write(self) -> bool:
         return (
@@ -1695,14 +1708,14 @@ class StreamSession:
         if not await self._write_deltas(text):
             await self.fail(ERR_RESPONSE_TOO_LARGE)
 
-    async def _write_deltas(
-        self, text: str, *, during_terminal: bool = False
-    ) -> bool:
+    async def _write_deltas(self, text: str) -> bool:
         for chunk in chunk_text(text, self.max_delta_bytes):
             size = len(chunk.encode("utf-8"))
             async with self._write_lock:
-                if self.cancelled or self.terminal or (
-                    self._terminal_pending and not during_terminal
+                if (
+                    self.cancelled
+                    or self.terminal
+                    or self._terminal_pending
                 ):
                     return True
                 if self.bytes_sent + size > self.max_response_bytes:
@@ -1743,6 +1756,10 @@ class StreamSession:
         consume its byte budget.
         """
         if not self._can_write():
+            return False
+        is_ui = mode in UI_TOOL_MODES
+        required = "ui-control" if is_ui else "generative-ui"
+        if required not in self.negotiated_features:
             return False
         built = _build_tool_frame(
             tool_id,
@@ -1865,7 +1882,7 @@ class StreamSession:
     async def _emit_ui_control(
         self, kind: str, request_id: str, tool_call_id: str, mode: str
     ) -> bool:
-        if not self._can_write():
+        if not self._can_write() or "ui-control" not in self.negotiated_features:
             return False
         if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
             return False
@@ -1906,18 +1923,6 @@ class StreamSession:
         self._terminal_pending = True
         self._terminal_done.clear()
         try:
-            tail = None
-            if self.before_fail is not None:
-                try:
-                    tail = await self.before_fail(message)
-                except Exception as exc:
-                    logger.debug("iroh pre-fail flush failed: %s", type(exc).__name__)
-            if self.cancelled:
-                return
-            if tail and not await self._write_deltas(tail, during_terminal=True):
-                message = ERR_RESPONSE_TOO_LARGE
-            if self.cancelled:
-                return
             await self._write(error_frame(message), terminal=True)
             if self.cancelled:
                 return
@@ -2084,6 +2089,8 @@ class ChannelServer:
         self._node_streams: dict[str, int] = {}
         self._node_prompt_times: dict[str, deque[float]] = {}
         self._blobs_out_clients: dict[str, set[int]] = {}
+        # Mutual hello features per node id: connection key -> negotiated set.
+        self._feature_clients: dict[str, dict[int, frozenset[str]]] = {}
         self._handshake_semaphore: Optional[asyncio.Semaphore] = None
         self.rejection_count = 0
         self._last_rejection_log = 0.0
@@ -2266,6 +2273,7 @@ class ChannelServer:
             self._node_streams.clear()
             self._node_prompt_times.clear()
             self._blobs_out_clients.clear()
+            self._feature_clients.clear()
             self._handshake_semaphore = None
 
     async def _accept_loop(self) -> None:
@@ -2380,6 +2388,33 @@ class ChannelServer:
         if not clients:
             self._blobs_out_clients.pop(remote_id, None)
 
+    def _drop_feature_client(self, remote_id: str, connection_key: int) -> None:
+        clients = self._feature_clients.get(remote_id)
+        if clients is None:
+            return
+        clients.pop(connection_key, None)
+        if not clients:
+            self._feature_clients.pop(remote_id, None)
+
+    def _record_feature_client(
+        self,
+        remote_id: str,
+        connection_key: int,
+        features: frozenset[str],
+    ) -> None:
+        if features:
+            self._feature_clients.setdefault(remote_id, {})[
+                connection_key
+            ] = features
+        else:
+            self._drop_feature_client(remote_id, connection_key)
+
+    def _active_features(self, remote_id: str) -> frozenset[str]:
+        clients = self._feature_clients.get(remote_id)
+        if not clients:
+            return frozenset()
+        return frozenset().union(*clients.values())
+
     async def _serve_connection(self, connection: Any, remote_id: str) -> None:
         stream_semaphore = asyncio.Semaphore(self.max_streams_per_connection)
         connection_state = {"key": id(connection), "closed": False}
@@ -2421,6 +2456,7 @@ class ChannelServer:
         finally:
             connection_state["closed"] = True
             self._drop_blobs_out_client(remote_id, connection_state["key"])
+            self._drop_feature_client(remote_id, connection_state["key"])
 
     async def _reject_stream(self, bi_stream: Any) -> None:
         await self._send_error(bi_stream.send(), ERR_TOO_MANY_STREAMS)
@@ -2598,10 +2634,20 @@ class ChannelServer:
             # Opt-in catalog: the provider is never called for a plain probe.
             if hello_requests_commands(raw):
                 hello["commands"] = self._bounded_command_catalog(hello["features"])
+            client_features = parse_hello_client_features(raw)
+            offered = frozenset(hello["features"])
+            negotiated = frozenset(
+                feature for feature in client_features if feature in offered
+            )
+            # The stream task may outlive its connection; never record an
+            # opt-in for a connection that has already closed.
+            if connection_state is None or not connection_state["closed"]:
+                key = 0 if connection_state is None else connection_state["key"]
+                self._record_feature_client(remote_id, key, negotiated)
+            else:
+                self._drop_feature_client(remote_id, connection_state["key"])
             # Mutual `blobs-out` negotiation, tracked per authenticated node.
-            if blobs_out and BLOBS_OUT_FEATURE in parse_hello_client_features(raw):
-                # The stream task may outlive its connection; never record an
-                # opt-in for a connection that has already closed.
+            if blobs_out and BLOBS_OUT_FEATURE in client_features:
                 if connection_state is None or not connection_state["closed"]:
                     key = 0 if connection_state is None else connection_state["key"]
                     self._blobs_out_clients.setdefault(remote_id, set()).add(key)
@@ -2678,6 +2724,7 @@ class ChannelServer:
             session_id=prompt.session_id,
             chat_id=chat_id,
             max_response_bytes=self.max_response_bytes,
+            negotiated_features=self._active_features(remote_id),
         )
         session.slash_prompt = prompt.text.lstrip().startswith("/")
         session.blobs_out_negotiated = (
@@ -2699,9 +2746,14 @@ class ChannelServer:
             finished_task = asyncio.create_task(session.finished.wait())
             # Protocol-3 control reader: starts only after the complete request
             # and attachment upload; stops at terminal/disconnect/cancel/timeout.
-            control_task = asyncio.create_task(
-                self._control_reader(reader, session)
-            )
+            if "ui-control" in session.negotiated_features:
+                control_task = asyncio.create_task(
+                    self._control_reader(reader, session)
+                )
+            else:
+                control_task = asyncio.create_task(
+                    self._drain_until_eof(recv, session)
+                )
             try:
                 await self._wait_for_session_end(
                     session, finished_task, stopped_task
@@ -2738,6 +2790,17 @@ class ChannelServer:
                         "iroh session-end cleanup failed: %s",
                         type(exc).__name__,
                     )
+
+    async def _drain_until_eof(self, recv: Any, session: "StreamSession") -> None:
+        """Drain a client that never negotiates ui-control."""
+        while not session.terminal and not session.cancelled:
+            try:
+                chunk = await recv.read(PROMPT_READ_CHUNK)
+            except (ConnectionError, OSError):
+                return
+            if not chunk:
+                return
+            await asyncio.sleep(0)
 
     async def _control_reader(
         self, reader: "LineReader", session: "StreamSession"

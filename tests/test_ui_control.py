@@ -224,9 +224,17 @@ def _allowlist(tmp_path):
 NODE = "a" * 64
 
 
+async def _advertise(server, *features):
+    hello = _FakeBi(
+        _encode({"type": "hello", "protocol": 3, "features": list(features)})
+    )
+    await server._serve_stream(hello, NODE)
+
+
 async def test_control_reader_routes_ui_response_after_prompt(tmp_path):
     received = []
     server = _make_server(tmp_path, None)
+    await _advertise(server, "ui-control")
 
     async def handler(session, text):
         await asyncio.sleep(0.01)
@@ -264,6 +272,7 @@ async def test_control_reader_routes_ui_response_after_prompt(tmp_path):
 async def test_control_reader_ignores_unknown_and_malformed_frames(tmp_path):
     received = []
     server = _make_server(tmp_path, None)
+    await _advertise(server, "ui-control")
 
     async def handler(session, text):
         await asyncio.sleep(0.01)
@@ -619,8 +628,36 @@ async def test_present_handler_schedules_announcement_inside_loop(tmp_path, monk
     )
     await asyncio.sleep(0)
 
-    assert json.loads(result)["ok"] is True
+    assert result == '{"ok":true,"status":"presented"}'
     assert [frame for frame in session.frames if frame[0] == "tool"]
+
+
+async def test_present_task_is_retained_until_completion(tmp_path, monkeypatch):
+    import tools as iroh_tools
+
+    release = asyncio.Event()
+
+    class BlockingService:
+        async def present_ui(self, arguments, context):
+            await release.wait()
+            return ""
+
+    monkeypatch.setattr(iroh_tools, "_service", BlockingService())
+    monkeypatch.setattr(iroh_tools, "_present_tasks", set())
+
+    result = iroh_tools._present({"components": []})
+    await asyncio.sleep(0)
+
+    assert result == '{"ok":true,"status":"presented"}'
+    assert len(iroh_tools._present_tasks) == 1
+    task = next(iter(iroh_tools._present_tasks))
+    assert not task.done()
+
+    release.set()
+    await asyncio.wait_for(task, timeout=1)
+    await asyncio.sleep(0)
+
+    assert iroh_tools._present_tasks == set()
 async def test_hermes_session_alias_finds_the_active_stream(tmp_path):
     service = _service(tmp_path)
     session = _FakeUISession()

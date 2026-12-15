@@ -199,8 +199,8 @@ call. `reason=no_records` means no captured or recent call was available;
 `no_match` means candidates existed but none matched; `already_announced` means
 the matching call was already emitted; and `invalid_arguments` means a matched
 record could not be bounded into a safe frame. `router_buffer` and
-`final_delivery` events explain delayed text and final collection using lengths
-and statuses only.
+`final_delivery` events explain delivery decisions and final collection using
+lengths and statuses only.
 
 Diagnostics never include progress text, paths, argument keys or values, file
 contents, queries, credentials, raw Hermes session ids, chat ids, node ids, or
@@ -450,7 +450,14 @@ dedicated bidirectional stream, sends one hello line, and finishes its write sid
 ```json
 {"type":"hello","protocol":3}
 ```
-A `blobs-out`-capable client adds `"features":["blobs-out"]`.
+A capability-aware client adds its own `"features"` array, for example
+`["generative-ui","ui-control","blobs-out"]`. A feature is active for a node
+only when both the client hello and the server hello list it; unknown or
+malformed entries are ignored, and at most 64 client entries are read.
+Activation stays effective while at least one authenticated connection from
+that node that advertised it remains open. A client that never sends
+`features` keeps the base text exchange and receives no optional tool/UI
+frames.
 
 An attachment-capable server replies with one line and finishes its response side:
 
@@ -573,7 +580,7 @@ for forward compatibility.
 | --- | --- | --- |
 | `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`; optional `commands`: `true` requests the bounded command catalog |
 | `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available, plus `models` when the model catalog is available, plus `session-delete` when the gateway session-deletion path is available; plus a bounded `commands` array when the request asked for it |
-| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; `blobs-out` opts in to `file_ref`) |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; active only when the server also lists them; `generative-ui` gates ordinary `tool` frames, `ui-control` gates UI `tool`/`tool_wait`/`tool_result` frames and `ui_response` reading, `blobs-out` opts in to `file_ref`) |
 | `models` | client → server | `type`: `"models"`, `session_id`: optional string (same rules as a prompt) |
 | `models` | server → client | `type`: `"models"`, `providers`: array of provider rows, `current_model`: string, `current_provider`: string; one line capped at 1 MiB |
 | `delete_session` | client → server | `type`: `"delete_session"`, `session_id`: required string (same rules as a prompt) |
@@ -745,8 +752,10 @@ the frame is exactly `{"type":"done"}` when no metadata is available.
   The keys are distinct so a client cannot mistake session totals for the cost
   of one reply.
 - The serialized `metadata` object is capped at 4096 bytes. If it would exceed
-  that bound or cannot be encoded as JSON, the server sends a bare
-  `{"type":"done"}` and the turn still completes normally.
+  that bound, cannot be encoded as JSON, or has a malformed mandatory field
+  (`schema` not an integer, `generated_at` not an ISO-8601 UTC timestamp ending
+  in `Z`, or `latency_ms` not a non-negative integer), the server omits the
+  object and sends a bare `{"type":"done"}`; the turn still completes normally.
 - Only a successful `done` frame carries metadata. `error` terminal frames never
   do.
 - Metadata does not consume the response byte budget:
@@ -761,9 +770,10 @@ the frame is exactly `{"type":"done"}` when no metadata is available.
 ### Tool call frames
 
 A `tool` frame is optional structured data for a tool call whose human-readable
-progress line is truncated (for example with `...`). It is sent only when the
-server can recover the recorded arguments from the live Hermes agent; otherwise
-no frame is sent and the text stream is unchanged.
+progress line is truncated (for example with `...`). It is sent only when
+`generative-ui` is active for the node and the server can recover the recorded
+arguments from the live Hermes agent; otherwise no frame is sent and the text
+stream and terminal frame are unchanged.
 
 ```json
 {"type":"tool","id":"call_abc123","name":"web_search","arguments":{"query":"heavy lift project cargo vessel voyage analysis"}}
@@ -805,8 +815,8 @@ no frame is sent and the text stream is unchanged.
   Overlong strings and collections are trimmed, unsupported values become
   `"[unsupported]"`, and the frame carries `"truncated":true`.
 - Tool frames do not consume the assistant-text response budget. A client that
-  does not understand `tool` ignores it and sees exactly the same `delta` text and
-  exactly one terminal frame.
+  does not understand `tool` or has not activated `generative-ui` sees exactly
+  the same `delta` text and exactly one terminal frame.
 - File-tool progress is correlated by operation as well as visible path text.
   `read_file` may show a basename, a truncated basename or path, and an optional
   line label such as ` L20` or ` L20-35`; Hermes path aliases (`path`, `file`,
@@ -848,6 +858,12 @@ toolset:
   correlated `spec_validation`, and returns the client's `ok`, issues, and
   feedback so the model can repair an invalid spec in the same turn.
 
+UI `tool` frames (`mode` `present`, `prompt_user`, or `render_spec`),
+`tool_wait`, and `tool_result` require `ui-control` to be active for the node.
+Without it the server sends none of those frames; the text stream and terminal
+frame continue unchanged, and `present`/`prompt_user`/`render_spec` resolve
+without a client response (for example `frame_rejected` or timeout).
+
 When `prompt_user` UI is available, a model call to Hermes' built-in `clarify`
 is rendered as the same interactive `prompt_user` UI and answered in the same
 turn. The channel implements Hermes' native `send_clarify` card: each question
@@ -865,12 +881,14 @@ request:
 {"type":"ui_response","request_id":"<from tool_wait>","tool_call_id":"<tool-call id>","response_type":"answer","payload":{"value":"yes"}}
 ```
 
-The server validates the 256 KiB control-frame limit, correlates only with the
-pending call on the same authenticated stream and session, resolves it at most
-once, and emits one `tool_result`. Duplicate, stale, malformed, unknown, or
-cross-stream responses are ignored. A disconnect, cancellation, timeout,
-terminal completion, or plugin unload resolves pending calls with a bounded
-result; no tool call is left unresolved.
+The server validates the 256 KiB control-frame limit, reads `ui_response` frames
+only on a stream from a node with `ui-control` active (on any other stream the
+client input is drained without action), correlates only with the pending call
+on the same authenticated stream and session, resolves it at most once, and
+emits one `tool_result`. Duplicate, stale, malformed, unknown, or cross-stream
+responses are ignored. A disconnect, cancellation, timeout, terminal
+completion, or plugin unload resolves pending calls with a bounded result; no
+tool call is left unresolved.
 
 UI `tool`, `tool_wait`, and `tool_result` frames use the existing frame sequence
 and never alter delta text or produce a terminal frame. UI announcements do not
@@ -896,12 +914,12 @@ starts a new text segment (for example after a tool call), the server separates
 it from the previous segment with a blank line (`\n\n`) inside the next delta.
 A segment boundary never ends the response.
 
-An unterminated trailing line is retained across cumulative deliveries so a split
-progress line can be correlated and announced before its completed text. The
-buffer is bounded; when a line exceeds that bound it is flushed without loss.
-At turn end, any remaining fragment is flushed as text without inventing a
-`tool` frame. Consequently, the final unterminated line of ordinary streamed text
-may arrive on the next newline, the safety-bound flush, or the turn-final delta.
+Assistant text is forwarded as it is produced; the server does not wait for a
+newline before sending a delta. An unterminated trailing line therefore arrives
+immediately, and a progress line split across deltas may arrive as text without
+a matching `tool` frame. A `tool` frame is emitted only when a delta carries the
+complete correlatable progress line. A turn-end fragment is sent as ordinary
+text without inventing a `tool` frame.
 
 Each `delta` frame carries at most 16 KiB (16 * 1024 bytes) of UTF-8 content;
 longer text is split on character boundaries, so a client can concatenate
@@ -1325,7 +1343,7 @@ plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **3.7.1** (this plugin) with
+**Matching release pair:** `iroh-channel` **3.8.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.17.0**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
 (`ui_contract/manifest.json`, contract version 1, protocol 3) are released
