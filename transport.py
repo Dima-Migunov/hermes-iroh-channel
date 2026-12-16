@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
+from hermes_channel_common.state import PrivateStateError, ensure_private_path
+
 logger = logging.getLogger(__name__)
 
 ALPN = b"iroh-channel/3"
@@ -200,6 +202,42 @@ def default_key_path() -> Path:
 
 def default_allowlist_path() -> Path:
     return default_state_dir() / "allowlist.json"
+
+
+def repair_state_permissions(
+    *,
+    state_dir: Optional[Path] = None,
+    key_path: Optional[Path] = None,
+    allowlist_path: Optional[Path] = None,
+) -> None:
+    """Tighten owned plugin/sidecar state after an install or update."""
+    directory = (
+        Path(state_dir).expanduser()
+        if state_dir is not None
+        else default_state_dir()
+    )
+    ensure_private_path(directory)
+    ensure_private_path(
+        Path(key_path).expanduser()
+        if key_path is not None
+        else default_key_path()
+    )
+    ensure_private_path(
+        Path(allowlist_path).expanduser()
+        if allowlist_path is not None
+        else default_allowlist_path()
+    )
+    managed = directory / "blobsd"
+    ensure_private_path(managed)
+    for name in ("bin", "store", "blobsd-inbox", "blobsd-inbound-store"):
+        ensure_private_path(managed / name, recursive=True)
+    for name in (
+        "files.key",
+        "blobsd.trust",
+        "blobsd.log",
+        "blobsd.managed.json",
+    ):
+        ensure_private_path(managed / name)
 
 
 def turn_timeout_from_env(default: float = DEFAULT_TURN_TIMEOUT) -> float:

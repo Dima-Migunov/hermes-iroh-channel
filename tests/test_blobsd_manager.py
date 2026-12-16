@@ -229,19 +229,38 @@ def test_install_once_http_404_is_retryable(tmp_path):
     assert excinfo.value.retryable is True
 
 
-def test_install_once_refuses_insecure_state_directory(tmp_path):
+def test_install_once_repairs_permissive_state_directory(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
     os.chmod(state, 0o755)
+    data = b"fake binary"
+    digest = hashlib.sha256(data).hexdigest()
+    asset = blobsd_manager.asset_name()
 
-    with pytest.raises(blobsd_manager.InstallError, match="not private"):
-        blobsd_manager.install_once(
-            state,
-            version="9.9.9",
-            env={},
-            fetch=lambda *a: b"",
-            fetch_file=lambda *a, **k: "0" * 64,
-        )
+    def fetch(url, max_bytes, timeout):
+        return f"{digest}  {asset}\n".encode()
+
+    def fetch_file(url, destination, max_bytes, *, progress=None):
+        destination.write_bytes(data)
+        return digest
+
+    binary = blobsd_manager.install_once(
+        state, version="9.9.9", env={}, fetch=fetch, fetch_file=fetch_file
+    )
+
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    assert stat.S_IMODE((state / "bin").stat().st_mode) == 0o700
+    assert stat.S_IMODE(binary.stat().st_mode) == 0o700
+
+
+def test_ensure_private_dir_refuses_a_symlink(tmp_path):
+    target = tmp_path / "real"
+    target.mkdir(mode=0o700)
+    link = tmp_path / "state"
+    link.symlink_to(target)
+
+    with pytest.raises(blobsd_manager.InstallError):
+        blobsd_manager._ensure_private_dir(link)
 
 
 def test_install_once_override_uses_local_executable(tmp_path):

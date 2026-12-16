@@ -123,18 +123,20 @@ hermes config set HERMES_IROH_ALLOWLIST "<64-hex-node-id>"
 
 ### File permissions
 
-The node key must be a regular `0600` file owned by the current user, and the
-state directory must not be group- or world-writable. If startup reports a key
-mode or state-directory error, fix it or move state:
+The node key and state directory must be owned by the current user. At startup
+the plugin automatically tightens group/other permissions on its owned state
+paths (state directory, node key, allowlist, and the managed `blobsd` tree), so
+the standard Hermes install/update flow needs no manual `chmod`. A symlinked or
+foreign-owned path is still refused.
+
+If identity must survive a plugin reinstall, move state outside the plugin:
 
 ```bash
-chmod 600 node.key
-chmod 700 <state directory>
 hermes config set HERMES_IROH_STATE_DIR "$HOME/.hermes/iroh-channel"
 ```
 
-Move `node.key` and `allowlist.json` into the new directory before restarting.
-Ownership and modes are checked; a symlinked key or allowlist is refused.
+Move `node.key`, `allowlist.json`, and `blobsd/` into that directory before
+restarting; the plugin creates or tightens the directory and files on startup.
 
 ### Dependency check
 
@@ -154,7 +156,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.0.0)
+Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.0.1)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`
@@ -213,8 +215,8 @@ instead of silently changing the identity.
 | Client connects, then is immediately closed | Its node id is not allowlisted: run `/iroh_allow <node_id>` and reconnect |
 | Clients on another network cannot connect | Relaying is disabled (`HERMES_IROH_RELAY=disabled`) and no direct address is reachable |
 | `relay: invalid configuration` | `HERMES_IROH_RELAY` needs `disabled`/`off`/`none` or absolute http(s) URLs with a host and no userinfo |
-| Startup fails naming the key mode | Run `chmod 600 node.key` and restart; the key is never modified automatically |
-| Startup fails naming the state directory | `chmod 700` it or point `HERMES_IROH_STATE_DIR` at a private directory |
+| Startup fails naming the key mode | The key is a symlink or not owned by the current user; replace it with a regular owned file |
+| Startup fails naming the state directory | The directory is a symlink or not owned by the current user; fix ownership or point `HERMES_IROH_STATE_DIR` at a private directory |
 | Client gets `invalid_prompt` on a valid-looking prompt | `session_id` must match `^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$` |
 | Client gets `rate_limited` | The per-node prompt rate was exceeded; wait for the 60-second window or raise `HERMES_IROH_MAX_PROMPTS_PER_MINUTE` |
 | Client gets `response_too_large` | The reply exceeded the per-turn cap; raise `HERMES_IROH_MAX_RESPONSE_BYTES` |

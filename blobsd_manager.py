@@ -32,6 +32,8 @@ try:
 except ImportError:
     import blobsd as iroh_blobsd
 
+from hermes_channel_common.state import PrivateStateError, ensure_private_path
+
 logger = logging.getLogger(__name__)
 
 BINARY_OVERRIDE_ENV = "HERMES_IROH_BLOBSD_BIN"
@@ -271,33 +273,34 @@ def fetch_to_file(
 
 
 def _ensure_private_dir(path: Path) -> None:
-    if hasattr(os, "getuid"):
-        try:
-            info = os.lstat(path)
-        except FileNotFoundError:
-            info = None
-        if info is not None:
-            if not stat.S_ISDIR(info.st_mode):
-                raise InstallError("state directory is not a private directory")
-            if info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise InstallError("state directory is not private")
-            return
     try:
-        missing = []
-        current = path
-        while not current.exists():
-            missing.append(current)
-            parent = current.parent
-            if parent == current:
-                raise OSError("no existing parent")
-            current = parent
-        # Create each missing level with 0700; `parents=True` would leave
-        # intermediate directories at the process umask (commonly 0755/0775).
-        for directory in reversed(missing):
-            os.mkdir(directory, 0o700)
-        if hasattr(os, "chmod"):
-            os.chmod(path, 0o700)
-    except OSError as exc:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISDIR(info.st_mode):
+            raise InstallError("state directory is not a private directory")
+    else:
+        try:
+            missing = []
+            current = path
+            while not current.exists():
+                missing.append(current)
+                parent = current.parent
+                if parent == current:
+                    raise OSError("no existing parent")
+                current = parent
+            # Create each missing level with 0700; `parents=True` would leave
+            # intermediate directories at the process umask (commonly 0755/0775).
+            for directory in reversed(missing):
+                os.mkdir(directory, 0o700)
+            if hasattr(os, "chmod"):
+                os.chmod(path, 0o700)
+        except OSError as exc:
+            raise InstallError("state directory is not private") from exc
+    try:
+        ensure_private_path(path)
+    except PrivateStateError as exc:
         raise InstallError("state directory is not private") from exc
 
 
@@ -628,7 +631,23 @@ class BlobsdManager:
             if not permanent:
                 backoff = min(60.0, backoff * 2)
 
+    def _repair_managed_permissions(self) -> None:
+        try:
+            ensure_private_path(self.managed_dir)
+            for name in ("bin", STORE_DIR, "blobsd-inbox", "blobsd-inbound-store"):
+                ensure_private_path(self.managed_dir / name, recursive=True)
+            for name in (
+                KEY_FILE,
+                TRUST_FILE,
+                LOG_FILE,
+                MANAGED_MARKER,
+            ):
+                ensure_private_path(self.managed_dir / name)
+        except PrivateStateError as exc:
+            raise InstallError("state directory is not private") from exc
+
     async def _ensure_sidecar(self) -> None:
+        self._repair_managed_permissions()
         marker = self._read_marker()
         ours = bool(marker) and marker.get("socket") == str(self.config.socket_path)
         if ours:
@@ -765,6 +784,7 @@ class BlobsdManager:
                 return
 
     async def _start_managed(self, binary: Path) -> None:
+        self._repair_managed_permissions()
         _ensure_private_dir(self.managed_dir)
         key_path = self.managed_dir / KEY_FILE
         store_dir = self.managed_dir / STORE_DIR

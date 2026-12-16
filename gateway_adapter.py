@@ -479,6 +479,10 @@ class ChannelService:
         async with self._lifecycle_lock:
             if self.server is not None and self.server.running:
                 return self.server
+            transport.repair_state_permissions(
+                key_path=self.key_store.path,
+                allowlist_path=self.allowlist.path,
+            )
             limits = transport.server_limits_from_env()
             server = self.server_factory(
                 key_store=self.key_store,

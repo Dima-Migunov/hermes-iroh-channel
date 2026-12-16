@@ -232,22 +232,18 @@ If outbound file serving is configured (`files_dir` set, so the plugin supervise
 ```bash
 hermes gateway stop
 hermes plugins update iroh-channel
-chmod 700 ~/.hermes/plugins/iroh-channel/blobsd
 hermes gateway start
 ```
 
-Two update-time quirks make this necessary:
+Stopping the gateway first is required because the installer replaces the plugin
+directory while a running managed sidecar owns `blobsd.sock` there, so the
+replace fails with `No such device or address`.
 
-- The installer publishes by replacing the plugin directory. A running managed
-  sidecar owns `blobsd.sock` there, so the replace fails with
-  `No such device or address`.
-- A fresh checkout writes `blobsd/` with mode `0775`. The manager requires `0700`
-  and otherwise stays quietly `unavailable` — no child, no socket, and no new
-  `blobsd ready` line — while the gateway itself looks healthy.
-- A group-writable plugin state directory (the socket parent) is refused by the
-  sidecar for privacy. Run `chmod 700 ~/.hermes/plugins/iroh-channel` or set
-  `HERMES_IROH_STATE_DIR` to a private directory; the sidecar never chmods an
-  existing parent.
+The plugin repairs owner-only permissions on its owned state paths (plugin state
+directory, node key, allowlist, and managed `blobsd` directory, binary, key,
+store, inbox, and logs) at startup, so a fresh checkout's permissive modes no
+longer require manual `chmod`. Symlinks and paths owned by another user remain
+fail-closed.
 
 A pinned install (`pinned@<sha>`) is not moved by `plugins update`; install the
 desired commit explicitly with the gateway stopped:
@@ -255,7 +251,6 @@ desired commit explicitly with the gateway stopped:
 ```bash
 hermes gateway stop
 hermes plugins install Dima-Migunov/hermes-iroh-channel --ref <sha> --force --yes-deps --enable
-chmod 700 ~/.hermes/plugins/iroh-channel/blobsd
 hermes gateway start
 ```
 
@@ -1410,7 +1405,7 @@ plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **5.0.0** (this plugin) with
+**Matching release pair:** `iroh-channel` **5.0.1** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
 attachments, and the generated UI contract (`ui_contract/manifest.json`,

@@ -224,6 +224,41 @@ def test_new_leaf_directories_are_owner_only(tmp_path):
     assert file_mode(target.parent) == 0o700
 
 
+def test_repair_state_permissions_repairs_installed_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_IROH_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("HERMES_IROH_KEY_PATH", raising=False)
+    state = tmp_path
+    managed = state / "blobsd"
+    for directory in (state, managed, managed / "bin", managed / "store"):
+        directory.mkdir(mode=0o755, exist_ok=True)
+        directory.chmod(0o775)
+    (state / "node.key").write_bytes(b"k" * 32)
+    (state / "allowlist.json").write_text("{}", encoding="utf-8")
+    (managed / "files.key").write_bytes(b"f" * 32)
+    (managed / "bin" / "blobsd").write_bytes(b"binary")
+    (managed / "store" / "blobs.db").write_bytes(b"db")
+    for path in (
+        state / "node.key",
+        state / "allowlist.json",
+        managed / "files.key",
+        managed / "bin" / "blobsd",
+        managed / "store" / "blobs.db",
+    ):
+        path.chmod(0o755 if path.name == "blobsd" else 0o664)
+
+    transport.repair_state_permissions()
+
+    assert file_mode(state) == 0o700
+    assert file_mode(managed) == 0o700
+    assert file_mode(managed / "bin") == 0o700
+    assert file_mode(managed / "store") == 0o700
+    assert file_mode(state / "node.key") == 0o600
+    assert file_mode(state / "allowlist.json") == 0o600
+    assert file_mode(managed / "files.key") == 0o600
+    assert file_mode(managed / "bin" / "blobsd") == 0o700
+    assert file_mode(managed / "store" / "blobs.db") == 0o600
+
+
 # --------------------------------------------------------------------------- #
 # Allowlist mutation
 # --------------------------------------------------------------------------- #
