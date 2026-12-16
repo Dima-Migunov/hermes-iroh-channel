@@ -159,6 +159,7 @@ def test_alpn_and_hello_constants_are_stable():
         "ui-control",
     )
     assert transport.MODEL_CATALOG_FEATURE == "models"
+    assert transport.MODEL_MODES_FEATURE == "model_modes"
     assert transport.SESSION_DELETE_FEATURE == "session-delete"
     assert transport.MAX_MODEL_PROVIDERS == 100
     assert transport.MAX_MODELS_PER_PROVIDER == 500
@@ -168,6 +169,8 @@ def test_alpn_and_hello_constants_are_stable():
     assert transport.MAX_MODEL_PROVIDER_NAME == 200
     assert transport.MAX_MODEL_ID == 256
     assert transport.MAX_MODEL_CURRENT == 256
+    assert transport.MAX_MODEL_MODE_NAME == 32
+    assert transport.MAX_MODES_PER_MODEL == 8
     assert transport.MAX_MODEL_TOTAL == 1_000_000
 
 

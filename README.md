@@ -479,11 +479,12 @@ merges alternate spellings into aliases, omits CLI-only commands, and caps the
 response at 200 entries and the ordinary 64 KiB hello line. Servers that predate
 the flag ignore it and answer with the feature-only response.
 
-When the gateway exposes its public model catalog accessors, the server lists an
-extra `models` feature:
+When the gateway exposes its public model catalog accessors, the server lists
+extra `models` and `model_modes` features (the latter licenses the catalog's
+optional per-model mode fields):
 
 ```json
-{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models"]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models","model_modes"]}
 ```
 
 When the gateway exposes its session routing map and persistence deletion path,
@@ -529,6 +530,13 @@ Each provider row carries `slug`, `name`, `models` (model id strings),
 models per provider, 5,000 models total, and a 1 MiB encoded line; excess is
 trimmed from the tail in provider order and malformed rows are omitted. The
 response never includes provider URLs, API keys, or unknown provider fields.
+
+When the hello advertises `model_modes`, a row may also carry `modes`, a mapping
+from model id to that model's list of mode names, and the response may carry a
+top-level `current_mode` string. Mode names are opaque to the wire (at most 8
+per model, 32 bytes each, listed only for models the row carries); both fields
+are absent when the gateway's catalog provides no mode data, which is today's
+shape.
 
 If the accessors are missing, return nothing, or raise, the server replies
 `{"type":"error","message":"model_catalog_unavailable"}` and finishes the
@@ -1405,7 +1413,7 @@ plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **5.1.1** (this plugin) with
+**Matching release pair:** `iroh-channel` **5.2.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
 attachments, and the generated UI contract (`ui_contract/manifest.json`,

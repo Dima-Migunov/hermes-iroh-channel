@@ -70,7 +70,7 @@ def test_documented_hello_examples_match_the_codec():
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"]}',
         '{"type":"hello","protocol":4,"commands":true}',
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
-        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models"]}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models","model_modes"]}',
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","session-delete"]}',
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in"],"blobs_node_id":"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"}',
     ]

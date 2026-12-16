@@ -312,6 +312,68 @@ def test_clean_catalog_bounds_current_values():
     assert frame["current_provider"] == ""
 
 
+def test_clean_catalog_carries_mode_fields():
+    frame = transport.clean_model_catalog(
+        {
+            "providers": [
+                provider_row(
+                    "openai",
+                    is_current=True,
+                    modes={"gpt-5.1": ["instant", "thinking"]},
+                )
+            ],
+            "current_model": "gpt-5.1",
+            "current_provider": "openai",
+            "current_mode": "thinking",
+        }
+    )
+
+    assert frame["providers"][0]["modes"] == {"gpt-5.1": ["instant", "thinking"]}
+    assert frame["current_mode"] == "thinking"
+
+
+def test_clean_catalog_omits_mode_fields_when_absent():
+    frame = transport.clean_model_catalog(
+        {"providers": [provider_row("openai")], "current_mode": ""}
+    )
+
+    assert "modes" not in frame["providers"][0]
+    assert "current_mode" not in frame
+
+    frame = transport.clean_model_catalog(
+        {"providers": [provider_row("openai")], "current_mode": 7}
+    )
+    assert "current_mode" not in frame
+
+
+def test_clean_catalog_bounds_mode_entries():
+    row = provider_row(
+        "openai",
+        models=["gpt-5.1", "gpt-4"],
+        modes={
+            "gpt-5.1": ["ok", "", 3, "m" * (transport.MAX_MODEL_MODE_NAME + 1)]
+            + ["x"] * 12,
+            "gpt-4": "not-a-list",
+            "ghost-model": ["sneaky"],
+            7: ["int-key"],
+        },
+    )
+    frame = transport.clean_model_catalog({"providers": [row]})
+
+    assert frame["providers"][0]["modes"] == {"gpt-5.1": ["ok"] + ["x"] * 7}
+
+
+def test_clean_catalog_bounds_current_mode():
+    frame = transport.clean_model_catalog(
+        {
+            "providers": [],
+            "current_mode": "m" * (transport.MAX_MODEL_MODE_NAME + 5),
+        }
+    )
+
+    assert len(frame["current_mode"]) == transport.MAX_MODEL_MODE_NAME
+
+
 # --------------------------------------------------------------------------- #
 # Hello feature
 # --------------------------------------------------------------------------- #
@@ -324,11 +386,13 @@ def test_hello_advertises_models_only_when_available():
     )
 
     assert "models" not in plain["features"]
+    assert "model_modes" not in plain["features"]
     assert with_models["features"] == [
         "attachments",
         "generative-ui",
         "ui-control",
         "models",
+        "model_modes",
     ]
 
 
@@ -338,6 +402,7 @@ async def test_server_hello_advertises_models_only_with_a_provider(tmp_path):
     plain = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(plain, NODE_A)
     assert "models" not in plain.frames()[0]["features"]
+    assert "model_modes" not in plain.frames()[0]["features"]
 
     server.model_catalog_provider = catalog_provider({"providers": []})
     with_models = FakeBi(b'{"type":"hello","protocol":4}\n')
@@ -347,6 +412,7 @@ async def test_server_hello_advertises_models_only_with_a_provider(tmp_path):
         "generative-ui",
         "ui-control",
         "models",
+        "model_modes",
     ]
 
 
@@ -754,4 +820,5 @@ async def test_connect_wires_the_catalog_provider_and_hello_feature(
         "generative-ui",
         "ui-control",
         "models",
+        "model_modes",
     ]

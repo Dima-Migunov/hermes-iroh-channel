@@ -71,6 +71,9 @@ COMMAND_ARGUMENT_MODES = frozenset({"options", "text", "mixed"})
 # Model catalog bounds: one `models` response gets its own larger line cap and
 # keeps provider/model order while trimming excess from the tail.
 MODEL_CATALOG_FEATURE = "models"
+# Licenses the optional mode fields in the `models` response; advertised
+# exactly when the catalog feature is.
+MODEL_MODES_FEATURE = "model_modes"
 # Server-advertised capability for the dedicated-stream `delete_session` frame.
 SESSION_DELETE_FEATURE = "session-delete"
 MAX_MODEL_PROVIDERS = 100
@@ -81,6 +84,8 @@ MAX_MODEL_PROVIDER_SLUG = 128
 MAX_MODEL_PROVIDER_NAME = 200
 MAX_MODEL_ID = 256
 MAX_MODEL_CURRENT = 256
+MAX_MODEL_MODE_NAME = 32
+MAX_MODES_PER_MODEL = 8
 MAX_MODEL_TOTAL = 1_000_000
 MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
 MAX_ATTACHMENT_TICKET_BYTES = 4096
@@ -1270,17 +1275,43 @@ def clean_model_provider(entry: Any) -> Optional[dict]:
     is_current = entry.get("is_current")
     if not isinstance(is_current, bool):
         return None
-    return {
+    cleaned_models = [
+        model
+        for model in models
+        if isinstance(model, str) and 0 < len(model) <= MAX_MODEL_ID
+    ]
+    row = {
         "slug": slug,
         "name": name,
-        "models": [
-            model
-            for model in models
-            if isinstance(model, str) and 0 < len(model) <= MAX_MODEL_ID
-        ],
+        "models": cleaned_models,
         "total_models": total_models,
         "is_current": is_current,
     }
+    modes = clean_model_modes(entry.get("modes"), cleaned_models)
+    if modes:
+        row["modes"] = modes
+    return row
+
+
+def clean_model_modes(raw: Any, models: list[str]) -> Optional[dict]:
+    """Bounded per-model modes mapping; invalid entries drop, not the row."""
+    if not isinstance(raw, dict):
+        return None
+    listed = set(models)
+    cleaned: dict[str, list[str]] = {}
+    for model, modes in raw.items():
+        if not isinstance(model, str) or model not in listed:
+            continue
+        if not isinstance(modes, (list, tuple)):
+            continue
+        names = [
+            name
+            for name in modes
+            if isinstance(name, str) and 0 < len(name) <= MAX_MODEL_MODE_NAME
+        ]
+        if names:
+            cleaned[model] = names[:MAX_MODES_PER_MODEL]
+    return cleaned or None
 
 
 def clean_model_catalog(catalog: Any) -> Optional[dict]:
@@ -1298,6 +1329,12 @@ def clean_model_catalog(catalog: Any) -> Optional[dict]:
     current_provider = (
         current_provider[:MAX_MODEL_CURRENT]
         if isinstance(current_provider, str)
+        else ""
+    )
+    current_mode = catalog.get("current_mode")
+    current_mode = (
+        current_mode[:MAX_MODEL_MODE_NAME]
+        if isinstance(current_mode, str)
         else ""
     )
 
@@ -1319,6 +1356,8 @@ def clean_model_catalog(catalog: Any) -> Optional[dict]:
         "current_model": current_model,
         "current_provider": current_provider,
     }
+    if current_mode:
+        frame["current_mode"] = current_mode
     while True:
         try:
             encoded = encode_frame(frame)
@@ -1377,6 +1416,7 @@ def parse_hello(
             hello["blobs_node_id"] = normalized
     if models:
         features.append(MODEL_CATALOG_FEATURE)
+        features.append(MODEL_MODES_FEATURE)
     if session_delete:
         features.append(SESSION_DELETE_FEATURE)
     return hello
