@@ -116,6 +116,15 @@ def test_release_workflow_builds_assets_after_creating_the_tag():
     assert "tag: ${{ needs.release.outputs.tag }}" in workflow
 
 
+def test_release_workflow_checks_out_the_shared_channel_library():
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "hermes-channel-common.git" in workflow
+    assert "../../hermes-channel-common" in workflow
+
+
 def test_release_guidance_requires_a_paired_protocol4_release():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
