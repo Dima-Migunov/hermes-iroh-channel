@@ -3,7 +3,7 @@
 //! - own Iroh endpoint identity (`files.key`, same rules as `node.key`)
 //! - serves only regular files under a configured read-only root
 //! - enforces the channel allowlist on every blobs connection
-//! - loopback-only control socket: length-prefixed JSON `ping` / `ticket`
+//! - loopback-only control socket: length-prefixed JSON `ping` / `ticket` / `receive`
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use blobsd::{
     blobs_alpn, canonical_root, control, ensure_loopback, ensure_socket_parent,
-    load_or_create_key, resolve_under_root, Allowlist, AllowlistBlobs, PathError, SOCKET_MODE,
-    VERSION,
+    load_or_create_key, prepare_inbound_dir, resolve_under_root, Allowlist, AllowlistBlobs,
+    InboundReceiver, PathError, SOCKET_MODE, VERSION,
 };
 
 const USAGE: &str = "\
@@ -37,14 +37,18 @@ OPTIONS:
     --key <PATH>            files.key path [default: <root-parent>/files.key]
     --socket <PATH>         Loopback control socket [default: <key-dir>/blobsd.sock]
     --store <DIR>           Blob store dir [default: <key-dir>/blobsd-store]
+    --inbox <DIR>           Private inbound scratch inbox [default: <key-dir>/blobsd-inbox]
+    --inbound-store <DIR>   Private inbound blob store [default: <key-dir>/blobsd-inbound-store]
     --allowlist <PATH>      Channel allowlist.json [default: <key-dir>/allowlist.json]
     --help                  Print this help
 
 CONTROL (loopback, length-prefixed JSON: 4-byte BE length + UTF-8 JSON):
     {\"type\":\"ping\"}                          -> self-description
     {\"type\":\"ticket\",\"relpath\":\"a/b\"}   -> size + opaque blob ticket
+    {\"type\":\"receive\",\"ticket\":\"...\",    -> fetch inbound blob into scratch inbox
+     \"expected_node_id\":\"<64-hex>\",\"expected_size\":N,\"max_bytes\":N}
 
-ALPN served: see ping.allowpn (iroh-blobs). Allowlist env: HERMES_IROH_ALLOWLIST.
+ALPN served: see ping.alpn (iroh-blobs). Allowlist env: HERMES_IROH_ALLOWLIST.
 ";
 
 struct Config {
@@ -52,6 +56,8 @@ struct Config {
     key_path: PathBuf,
     socket_path: PathBuf,
     store_dir: PathBuf,
+    inbox_dir: PathBuf,
+    inbound_store_dir: PathBuf,
     allowlist_path: Option<PathBuf>,
 }
 
@@ -60,6 +66,8 @@ fn parse_args() -> Result<Config> {
     let mut key_path: Option<PathBuf> = None;
     let mut socket_path: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
+    let mut inbox_dir: Option<PathBuf> = None;
+    let mut inbound_store_dir: Option<PathBuf> = None;
     let mut allowlist_path: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
@@ -73,6 +81,8 @@ fn parse_args() -> Result<Config> {
             "--key" => key_path = Some(PathBuf::from(args.next().context("--key needs a value")?)),
             "--socket" => socket_path = Some(PathBuf::from(args.next().context("--socket needs a value")?)),
             "--store" => store_dir = Some(PathBuf::from(args.next().context("--store needs a value")?)),
+            "--inbox" => inbox_dir = Some(PathBuf::from(args.next().context("--inbox needs a value")?)),
+            "--inbound-store" => inbound_store_dir = Some(PathBuf::from(args.next().context("--inbound-store needs a value")?)),
             "--allowlist" => allowlist_path = Some(PathBuf::from(args.next().context("--allowlist needs a value")?)),
             other => bail!("unknown argument: {other}\n\n{USAGE}"),
         }
@@ -90,9 +100,20 @@ fn parse_args() -> Result<Config> {
     let key_path = key_path.unwrap_or_else(|| state_dir.join("files.key"));
     let socket_path = socket_path.unwrap_or_else(|| state_dir.join("blobsd.sock"));
     let store_dir = store_dir.unwrap_or_else(|| state_dir.join("blobsd-store"));
+    let inbox_dir = inbox_dir.unwrap_or_else(|| state_dir.join("blobsd-inbox"));
+    let inbound_store_dir =
+        inbound_store_dir.unwrap_or_else(|| state_dir.join("blobsd-inbound-store"));
     let allowlist_path = allowlist_path.or_else(|| Some(state_dir.join("allowlist.json")));
 
-    Ok(Config { root, key_path, socket_path, store_dir, allowlist_path })
+    Ok(Config {
+        root,
+        key_path,
+        socket_path,
+        store_dir,
+        inbox_dir,
+        inbound_store_dir,
+        allowlist_path,
+    })
 }
 
 #[tokio::main]
@@ -108,6 +129,13 @@ async fn main() -> Result<()> {
 
     std::fs::create_dir_all(&cfg.store_dir).ok();
     let store = FsStore::load(&cfg.store_dir).await.context("opening blob store")?;
+
+    // Inbound scratch lives outside the served root and is cleared on startup.
+    let inbox_dir = prepare_inbound_dir(&cfg.inbox_dir, &cfg.root, "inbound inbox")
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let inbound_store_dir =
+        prepare_inbound_dir(&cfg.inbound_store_dir, &cfg.root, "inbound store")
+            .map_err(|e| anyhow::anyhow!(e))?;
 
     let allowlist = Arc::new(Mutex::new(Allowlist::new(cfg.allowlist_path.clone())));
 
@@ -139,11 +167,18 @@ async fn main() -> Result<()> {
     let listener = bind_control(&socket_path).await?;
     restrict_socket(&socket_path)?;
 
+    let receiver = Arc::new(InboundReceiver::new(
+        endpoint.clone(),
+        inbound_store_dir,
+        inbox_dir.clone(),
+    ));
     let ctx = ControlCtx {
         node_id,
         root: cfg.root.clone(),
+        inbox: inbox_dir.to_string_lossy().into_owned(),
         store: store.clone(),
         endpoint: endpoint.clone(),
+        receiver,
     };
 
     eprintln!("blobsd ready node_id={}", ctx.node_id);
@@ -173,8 +208,10 @@ async fn main() -> Result<()> {
 struct ControlCtx {
     node_id: String,
     root: PathBuf,
+    inbox: String,
     store: FsStore,
     endpoint: Endpoint,
+    receiver: Arc<InboundReceiver>,
 }
 
 #[cfg(unix)]
@@ -190,11 +227,33 @@ async fn bind_control(path: &Path) -> Result<ControlListener> {
 #[cfg(not(unix))]
 compile_error!("blobsd control socket currently requires a Unix-like platform");
 
+async fn read_exact_buffered(
+    stream: &mut ControlStream,
+    prefetched: &mut Vec<u8>,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    let mut offset = 0;
+    while offset < buf.len() && !prefetched.is_empty() {
+        let count = (buf.len() - offset).min(prefetched.len());
+        buf[offset..offset + count].copy_from_slice(&prefetched[..count]);
+        prefetched.drain(..count);
+        offset += count;
+    }
+    if offset < buf.len() {
+        stream.read_exact(&mut buf[offset..]).await?;
+    }
+    Ok(())
+}
+
 async fn handle_control(mut stream: ControlStream, ctx: ControlCtx) {
+    let mut prefetched: Vec<u8> = Vec::new();
     loop {
         // 4-byte big-endian length prefix.
         let mut len_buf = [0u8; 4];
-        if stream.read_exact(&mut len_buf).await.is_err() {
+        if read_exact_buffered(&mut stream, &mut prefetched, &mut len_buf)
+            .await
+            .is_err()
+        {
             return;
         }
         let len = u32::from_be_bytes(len_buf) as usize;
@@ -203,11 +262,48 @@ async fn handle_control(mut stream: ControlStream, ctx: ControlCtx) {
             return;
         }
         let mut buf = vec![0u8; len];
-        if stream.read_exact(&mut buf).await.is_err() {
+        if read_exact_buffered(&mut stream, &mut prefetched, &mut buf)
+            .await
+            .is_err()
+        {
             return;
         }
-        let response = process_request(&buf, &ctx).await;
+        let response = {
+            let mut fut = Box::pin(process_request(&buf, &ctx));
+            let mut probe_buf = [0u8; 1];
+            loop {
+                tokio::select! {
+                    biased;
+                    response = &mut fut => break response,
+                    ready = stream.readable() => {
+                        if ready.is_err() {
+                            return;
+                        }
+                        match stream.try_read(&mut probe_buf) {
+                            // Peer disconnected: dropping `fut` aborts the fetch
+                            // and removes any scratch file via its drop guard.
+                            Ok(0) => return,
+                            Ok(count) => {
+                                // Pipelined data is not a disconnect; keep it for
+                                // the next request and wait for the reply.
+                                prefetched.extend_from_slice(&probe_buf[..count]);
+                                break fut.await;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
+        };
         if write_msg(&mut stream, &response).await.is_err() {
+            // The requester vanished before receiving the scratch path; remove
+            // the exported file instead of leaving it in the inbox.
+            if response.get("ok") == Some(&serde_json::Value::Bool(true)) {
+                if let Some(path) = response.get("path").and_then(|v| v.as_str()) {
+                    blobsd::remove_scratch_path(Path::new(&ctx.inbox), Path::new(path));
+                }
+            }
             return;
         }
     }
@@ -234,11 +330,32 @@ async fn process_request(raw: &[u8], ctx: &ControlCtx) -> serde_json::Value {
             alpn: blobs_alpn(),
             node_id: ctx.node_id.clone(),
             root: ctx.root.to_string_lossy().into_owned(),
+            inbox: ctx.inbox.clone(),
         })
         .unwrap(),
         control::Request::Ticket { relpath } => match issue_ticket(ctx, &relpath).await {
             Ok(resp) => serde_json::to_value(resp).unwrap(),
             Err(e) => serde_json::to_value(control::error(e)).unwrap(),
+        },
+        control::Request::Receive {
+            ticket,
+            expected_node_id,
+            expected_size,
+            max_bytes,
+            timeout_ms,
+        } => match ctx
+            .receiver
+            .receive(
+                &ticket,
+                &expected_node_id,
+                expected_size,
+                max_bytes,
+                timeout_ms,
+            )
+            .await
+        {
+            Ok(resp) => serde_json::to_value(resp).unwrap(),
+            Err(error) => serde_json::to_value(control::error(error.code())).unwrap(),
         },
     }
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -13,12 +14,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import transport
+import blobsd
 
 
 # --- hello `blobs-out` -------------------------------------------------------
 
 def test_hello_advertises_blobs_out_only_when_sidecar_healthy():
-    raw = b'{"type":"hello","protocol":3}\n'
+    raw = b'{"type":"hello","protocol":4}\n'
     assert "blobs-out" not in transport.parse_hello(raw)["features"]
     feats = transport.parse_hello(raw, blobs_out=True)["features"]
     assert "blobs-out" in feats
@@ -28,19 +30,19 @@ def test_hello_advertises_blobs_out_only_when_sidecar_healthy():
 
 
 def test_hello_without_sidecar_does_not_advertise_blobs_out():
-    raw = b'{"type":"hello","protocol":3}\n'
+    raw = b'{"type":"hello","protocol":4}\n'
     assert transport.parse_hello(raw, blobs_out=False)["features"] == list(transport.HELLO_FEATURES)
 
 
 def test_hello_client_features_parsed_unknown_tolerated():
     raw = json.dumps(
-        {"type": "hello", "protocol": 3, "features": ["blobs-out", "future-x", 5, None, ""]}
+        {"type": "hello", "protocol": 4, "features": ["blobs-out", "future-x", 5, None, ""]}
     ).encode() + b"\n"
     assert transport.parse_hello_client_features(raw) == ("blobs-out", "future-x")
     # malformed / non-list → empty, no raise
     assert transport.parse_hello_client_features(b"not json") == ()
-    assert transport.parse_hello_client_features(b'{"type":"hello","protocol":3,"features":"x"}') == ()
-    assert transport.parse_hello_client_features(b'{"type":"hello","protocol":3}') == ()
+    assert transport.parse_hello_client_features(b'{"type":"hello","protocol":4,"features":"x"}') == ()
+    assert transport.parse_hello_client_features(b'{"type":"hello","protocol":4}') == ()
 
 
 # --- file_ref frame ----------------------------------------------------------
@@ -236,3 +238,325 @@ async def test_emit_file_ref_ordering_gating_uniqueness():
     for line in send.lines:
         if json.loads(line)["type"] != "file_ref":
             assert b'"x"' not in line and b"ticket" not in line
+
+
+# --- hello `blobs-in` --------------------------------------------------------
+
+def test_hello_advertises_blobs_in_and_node_id_only_when_ready():
+    raw = b'{"type":"hello","protocol":4}\n'
+    plain = transport.parse_hello(raw)
+    assert "blobs-in" not in plain["features"]
+    assert "blobs_node_id" not in plain
+    node_id = "A" * 64
+    featured = transport.parse_hello(raw, blobs_in_node_id=node_id)
+    assert "blobs-in" in featured["features"]
+    assert featured["blobs_node_id"] == node_id.lower()
+    for bad in ("", "x" * 64, "a" * 63, 5, None):
+        response = transport.parse_hello(raw, blobs_in_node_id=bad)
+        assert "blobs-in" not in response["features"]
+        assert "blobs_node_id" not in response
+
+
+def test_hello_client_features_accepts_blobs_in_opt_in():
+    raw = json.dumps(
+        {"type": "hello", "protocol": 4, "features": ["blobs-in", "blobs-out"]}
+    ).encode() + b"\n"
+    assert transport.parse_hello_client_features(raw) == ("blobs-in", "blobs-out")
+
+
+# --- blobsd.receive client ---------------------------------------------------
+
+NODE_ID = "a" * 64
+
+
+def _receive_response(msg: dict) -> bytes:
+    payload = json.dumps(msg).encode("utf-8")
+    return len(payload).to_bytes(4, "big") + payload
+
+
+class FakeReceiveSidecar:
+    def __init__(self, socket_path: Path, handler):
+        self.socket_path = socket_path
+        self.handler = handler
+        self.requests: list[dict] = []
+        self.server = None
+
+    async def __aenter__(self):
+        async def handle(reader, writer):
+            try:
+                header = await reader.readexactly(4)
+                length = int.from_bytes(header, "big")
+                body = await reader.readexactly(length)
+                request = json.loads(body)
+                self.requests.append(request)
+                await self.handler(request, reader, writer)
+            except (asyncio.IncompleteReadError, ConnectionResetError, asyncio.CancelledError):
+                pass
+            finally:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        self.server = await asyncio.start_unix_server(handle, str(self.socket_path))
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        await self.server.wait_closed()
+        return False
+
+
+async def test_blobsd_receive_reads_validates_and_deletes_scratch(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    scratch = inbox / ".inbound-1"
+    scratch.write_bytes(b"abc")
+    scratch.chmod(0o600)
+    socket_path = tmp_path / "blobsd.sock"
+    seen = []
+
+    async def handler(request, reader, writer):
+        seen.append(request)
+        if request.get("type") == "receive":
+            writer.write(
+                _receive_response(
+                    {"ok": True, "path": str(scratch), "size": 3}
+                )
+            )
+            await writer.drain()
+
+    async with FakeReceiveSidecar(socket_path, handler):
+        data = await blobsd.receive(
+            socket_path,
+            "TICKET-SECRET-123",
+            NODE_ID,
+            3,
+            3,
+            inbox,
+            timeout=1.0,
+        )
+
+    assert data == b"abc"
+    assert not scratch.exists()
+    request = seen[0]
+    assert request["type"] == "receive"
+    assert request["expected_node_id"] == NODE_ID
+    assert request["expected_size"] == 3
+    assert request["max_bytes"] == 3
+    assert request["timeout_ms"] > 0
+    assert "TICKET-SECRET-123" not in repr(request.get("error"))
+
+
+async def test_blobsd_receive_rejects_path_escape_without_touching_outside(
+    tmp_path,
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"abc")
+    outside.chmod(0o600)
+    socket_path = tmp_path / "blobsd.sock"
+    ticket = "TICKET-SECRET-ESCAPE"
+
+    async def handler(request, reader, writer):
+        writer.write(
+            _receive_response({"ok": True, "path": str(outside), "size": 3})
+        )
+        await writer.drain()
+
+    async with FakeReceiveSidecar(socket_path, handler):
+        with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+            await blobsd.receive(
+                socket_path, ticket, NODE_ID, 3, 3, inbox, timeout=1.0
+            )
+
+    assert excinfo.value.code == "invalid_response"
+    assert outside.read_bytes() == b"abc"
+    assert ticket not in str(excinfo.value)
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="no symlinks")
+async def test_blobsd_receive_rejects_symlink_scratch(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"abc")
+    outside.chmod(0o600)
+    link = inbox / "link"
+    os.symlink(outside, link)
+    socket_path = tmp_path / "blobsd.sock"
+
+    async def handler(request, reader, writer):
+        writer.write(
+            _receive_response({"ok": True, "path": str(link), "size": 3})
+        )
+        await writer.drain()
+
+    async with FakeReceiveSidecar(socket_path, handler):
+        with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+            await blobsd.receive(
+                socket_path, "T", NODE_ID, 3, 3, inbox, timeout=1.0
+            )
+    assert excinfo.value.code == "invalid_response"
+    assert outside.read_bytes() == b"abc"
+
+
+async def test_blobsd_receive_rejects_size_and_owner_permission_mismatch(
+    tmp_path,
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    scratch = inbox / ".inbound-size"
+    scratch.write_bytes(b"abcd")
+    scratch.chmod(0o600)
+    socket_path = tmp_path / "blobsd.sock"
+
+    async def wrong_size(request, reader, writer):
+        writer.write(
+            _receive_response({"ok": True, "path": str(scratch), "size": 4})
+        )
+        await writer.drain()
+
+    async with FakeReceiveSidecar(socket_path, wrong_size):
+        with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+            await blobsd.receive(
+                socket_path, "T", NODE_ID, 3, 3, inbox, timeout=1.0
+            )
+    assert excinfo.value.code == "size_mismatch"
+    assert not scratch.exists()
+
+    scratch.write_bytes(b"abc")
+    scratch.chmod(0o644)
+    async def too_permissive(request, reader, writer):
+        writer.write(
+            _receive_response({"ok": True, "path": str(scratch), "size": 3})
+        )
+        await writer.drain()
+
+    socket_path2 = tmp_path / "blobsd2.sock"
+    async with FakeReceiveSidecar(socket_path2, too_permissive):
+        with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+            await blobsd.receive(
+                socket_path2, "T", NODE_ID, 3, 3, inbox, timeout=1.0
+            )
+    assert excinfo.value.code == "invalid_response"
+    assert not scratch.exists()  # unsafe scratch inside the inbox is removed
+
+
+@pytest.mark.parametrize(
+    ("server_error", "expected"),
+    [
+        ("node_mismatch", "node_mismatch"),
+        ("hash_mismatch", "hash_mismatch"),
+        ("size_mismatch", "size_mismatch"),
+        ("too_large", "too_large"),
+        ("timeout", "timeout"),
+        ("busy", "busy"),
+        ("fetch_failed", "fetch_failed"),
+        ("unexpected internal detail TICKET-X", "fetch_failed"),
+    ],
+)
+async def test_blobsd_receive_maps_sidecar_errors_without_tickets(
+    tmp_path, server_error, expected
+):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    socket_path = tmp_path / "blobsd.sock"
+
+    async def handler(request, reader, writer):
+        writer.write(_receive_response({"ok": False, "error": server_error}))
+        await writer.drain()
+
+    async with FakeReceiveSidecar(socket_path, handler):
+        with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+            await blobsd.receive(
+                socket_path,
+                "TICKET-X",
+                NODE_ID,
+                3,
+                3,
+                inbox,
+                timeout=1.0,
+            )
+    assert excinfo.value.code == expected
+    assert "TICKET-X" not in str(excinfo.value)
+
+
+async def test_blobsd_receive_unreachable_sidecar_is_fetch_failed(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+        await blobsd.receive(
+            tmp_path / "missing.sock",
+            "TICKET-X",
+            NODE_ID,
+            3,
+            3,
+            inbox,
+            timeout=0.1,
+        )
+    assert excinfo.value.code == "fetch_failed"
+
+
+async def test_blobsd_receive_deadline_expiry_times_out(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    socket_path = tmp_path / "blobsd.sock"
+
+    async def handler(request, reader, writer):
+        await asyncio.sleep(1)
+
+    async with FakeReceiveSidecar(socket_path, handler):
+        with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+            await blobsd.receive(
+                socket_path,
+                "TICKET-X",
+                NODE_ID,
+                3,
+                3,
+                inbox,
+                timeout=0.05,
+            )
+    assert excinfo.value.code == "timeout"
+
+
+async def test_blobsd_receive_cancellation_closes_request_and_cleans(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    scratch = inbox / ".inbound-cancel"
+    socket_path = tmp_path / "blobsd.sock"
+    created = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def handler(request, reader, writer):
+        scratch.write_bytes(b"abc")
+        scratch.chmod(0o600)
+        created.set()
+        data = await reader.read(1)
+        if not data:
+            try:
+                scratch.unlink()
+            except OSError:
+                pass
+            cleaned.set()
+
+    async with FakeReceiveSidecar(socket_path, handler):
+        task = asyncio.create_task(
+            blobsd.receive(
+                socket_path,
+                "TICKET-X",
+                NODE_ID,
+                3,
+                3,
+                inbox,
+                timeout=10.0,
+            )
+        )
+        await asyncio.wait_for(created.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(cleaned.wait(), timeout=2)
+    assert not scratch.exists()

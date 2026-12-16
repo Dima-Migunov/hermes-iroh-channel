@@ -206,6 +206,31 @@ TOOL_HISTORY_MESSAGES = 12
 TOOL_PENDING_MAX = 32
 TOOL_PENDING_TTL = 300.0
 RESPONSE_TAIL_MAX_CHARS = 4096
+DEFAULT_CANCEL_TIMEOUT = 5.0
+
+
+class _ActiveTurn:
+    def __init__(
+        self,
+        *,
+        chat_id: str,
+        adapter: Any,
+        source: Any,
+        session_key: Optional[str],
+        event: Any,
+        session: Any,
+    ) -> None:
+        self.chat_id = chat_id
+        self.adapter = adapter
+        self.source = source
+        self.session_key = session_key
+        self.event = event
+        self.session = session
+        self.completed = asyncio.Event()
+        self.processing_started = False
+        self.cancel_started = False
+        self.cancel_done = asyncio.Event()
+        self.cancel_result: Optional[str] = None
 
 
 TOOL_FRAME_DEBUG_ENV = "HERMES_IROH_DEBUG_TOOL_FRAMES"
@@ -301,6 +326,8 @@ class ChannelService:
         )
         self.blobsd_config: Any = None
         self.blobsd_manager: Any = None
+        self._active_turns: dict[str, _ActiveTurn] = {}
+        self.cancel_timeout = DEFAULT_CANCEL_TIMEOUT
 
     @classmethod
     def get(cls) -> "ChannelService":
@@ -458,6 +485,7 @@ class ChannelService:
                 allowlist=self.allowlist,
                 turn_timeout=transport.turn_timeout_from_env(),
                 on_session_end=self._release_session_state,
+                on_client_stop=self._on_client_stop,
                 max_pending_handshakes=limits.max_pending_handshakes,
                 max_streams_per_node=limits.max_streams_per_node,
                 max_prompts_per_minute=limits.max_prompts_per_minute,
@@ -465,6 +493,8 @@ class ChannelService:
             )
             server.on_ui_response = self.resolve_ui_response
             server.blobs_out_probe = self.blobs_out_available
+            server.blobs_in_probe = self.blobs_in_probe
+            server.blobs_receive = self.receive_inbound_blob
             server.command_catalog_provider = build_command_catalog
             await server.start()
             self.server = server
@@ -485,6 +515,181 @@ class ChannelService:
             if server is not None:
                 await server.stop()
 
+    def _remember_active_turn(
+        self,
+        session: transport.StreamSession,
+        adapter: Any,
+        source: Any,
+        event: Any,
+    ) -> _ActiveTurn:
+        turn = _ActiveTurn(
+            chat_id=session.chat_id,
+            adapter=adapter,
+            source=source,
+            session_key=_derive_session_key(adapter, source, event),
+            event=event,
+            session=session,
+        )
+        self._active_turns[session.chat_id] = turn
+        return turn
+
+    def _forget_active_turn(
+        self,
+        chat_id: str,
+        *,
+        session: Any = None,
+        turn: Optional[_ActiveTurn] = None,
+    ) -> None:
+        current = self._active_turns.get(chat_id)
+        if current is None:
+            return
+        if session is not None and current.session is not session:
+            return
+        if turn is not None and current is not turn:
+            return
+        current.completed.set()
+        self._active_turns.pop(chat_id, None)
+
+    def _find_turn_for_event(self, event: Any) -> Optional[_ActiveTurn]:
+        for turn in self._active_turns.values():
+            if turn.event is event:
+                return turn
+        chat_id = _event_chat_id(event)
+        if chat_id:
+            turn = self._active_turns.get(chat_id)
+            if turn is not None and (
+                turn.event is None
+                or getattr(turn.event, "source", None)
+                is getattr(event, "source", None)
+            ):
+                return turn
+        return None
+
+    def mark_processing_started(self, event: Any) -> None:
+        turn = self._find_turn_for_event(event)
+        if turn is not None:
+            turn.processing_started = True
+
+    def mark_processing_completed(self, event: Any, outcome: Any = None) -> None:
+        del outcome
+        turn = self._find_turn_for_event(event)
+        if turn is not None:
+            turn.completed.set()
+
+    async def _on_client_stop(self, session: transport.StreamSession) -> None:
+        self.core.ui.cancel_session(session)
+        await self.cancel_active_turn(session.chat_id)
+
+    async def cancel_active_turn(self, chat_id: str) -> Optional[str]:
+        """Request cancellation of the active Hermes turn for *chat_id*.
+
+        Bounded and idempotent: concurrent or repeated calls share one
+        cancellation request and wait for the same completion result.
+        """
+        turn = self._active_turns.get(chat_id)
+        if turn is None:
+            return None
+        if turn.cancel_started:
+            if not turn.cancel_done.is_set():
+                try:
+                    await asyncio.wait_for(
+                        turn.cancel_done.wait(), timeout=self.cancel_timeout
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            return turn.cancel_result
+        turn.cancel_started = True
+        if turn.completed.is_set():
+            turn.cancel_result = "completed"
+            turn.cancel_done.set()
+            return turn.cancel_result
+        try:
+            turn.cancel_result = await asyncio.wait_for(
+                self._cancel_turn(turn), timeout=self.cancel_timeout
+            )
+        except asyncio.TimeoutError:
+            logger.info("iroh audit: client stop cancel reason=timeout")
+            turn.cancel_result = "timeout"
+        except asyncio.CancelledError:
+            logger.info("iroh audit: client stop cancel reason=cancelled")
+            turn.cancel_result = "cancelled"
+            raise
+        except Exception as exc:
+            logger.info(
+                "iroh audit: client stop cancel reason=%s", type(exc).__name__
+            )
+            turn.cancel_result = "error"
+        finally:
+            if turn.cancel_result is None:
+                turn.cancel_result = "error"
+            turn.cancel_done.set()
+        return turn.cancel_result
+
+    async def _cancel_turn(self, turn: _ActiveTurn) -> str:
+        if turn.completed.is_set():
+            return "completed"
+        adapter = turn.adapter
+        source = turn.source
+        agent = live_agent(adapter, source)
+        if agent is not None:
+            interrupt = getattr(agent, "interrupt", None)
+            if callable(interrupt):
+                try:
+                    args, kwargs = _interrupt_call_arguments(interrupt)
+                    await _await_if_needed(interrupt(*args, **kwargs))
+                except Exception as exc:
+                    logger.info(
+                        "iroh audit: client stop interrupt reason=%s",
+                        type(exc).__name__,
+                    )
+        session_key = turn.session_key
+        source_chat_id = read_field(source, "chat_id")
+        if not isinstance(source_chat_id, str) or not source_chat_id:
+            source_chat_id = turn.chat_id
+        activity = getattr(adapter, "interrupt_session_activity", None)
+        if session_key and callable(activity):
+            try:
+                await _call_seam(
+                    activity,
+                    (
+                        ((session_key, source_chat_id), {}),
+                        ((session_key,), {"chat_id": source_chat_id}),
+                        ((session_key,), {}),
+                    ),
+                )
+            except Exception as exc:
+                logger.info(
+                    "iroh audit: client stop activity reason=%s",
+                    type(exc).__name__,
+                )
+        if agent is None and session_key:
+            cancel_processing = getattr(
+                adapter, "cancel_session_processing", None
+            )
+            if callable(cancel_processing):
+                try:
+                    await _call_seam(
+                        cancel_processing,
+                        (
+                            (
+                                (session_key,),
+                                {
+                                    "release_guard": True,
+                                    "discard_pending": False,
+                                },
+                            ),
+                            ((session_key,), {}),
+                        ),
+                    )
+                except Exception as exc:
+                    logger.info(
+                        "iroh audit: client stop processing reason=%s",
+                        type(exc).__name__,
+                    )
+        if not turn.completed.is_set():
+            await turn.completed.wait()
+        return "cancelled"
+
     def _release_session_state(self, session: transport.StreamSession) -> None:
         current = (
             self.server.session_for(session.chat_id)
@@ -492,6 +697,7 @@ class ChannelService:
             else None
         )
         if current is None or current is session:
+            self._forget_active_turn(session.chat_id, session=session)
             self.core.ui.release_session(session)
             self.release_turn_state(session.chat_id)
             self.router.release(session.chat_id)
@@ -505,6 +711,78 @@ class ChannelService:
         if manager is not None:
             return manager.is_ready()
         return False
+
+    def _sidecar_inbound_info(self) -> Optional[tuple[str, str]]:
+        manager = self.blobsd_manager
+        if manager is None:
+            return None
+        try:
+            if not manager.is_ready():
+                return None
+        except Exception:
+            return None
+        info_getter = getattr(manager, "sidecar_info", None)
+        if callable(info_getter):
+            try:
+                info = info_getter()
+            except Exception:
+                return None
+        else:
+            info = getattr(manager, "_info", {})
+        if not isinstance(info, Mapping):
+            return None
+        try:
+            from . import blobsd as iroh_blobsd
+        except ImportError:
+            import blobsd as iroh_blobsd
+        if info.get("alpn") != iroh_blobsd.BLOBS_ALPN_EXPECTED:
+            return None
+        node_id = info.get("node_id")
+        inbox = info.get("inbox")
+        if not isinstance(node_id, str) or not isinstance(inbox, str):
+            return None
+        normalized = node_id.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", normalized) or not inbox:
+            return None
+        return normalized, inbox
+
+    def blobs_in_probe(self) -> Optional[tuple[str, str]]:
+        """(node_id, inbox) only while the sidecar is ready on the blobs ALPN."""
+        return self._sidecar_inbound_info()
+
+    def blobs_in_available(self) -> bool:
+        return self._sidecar_inbound_info() is not None
+
+    async def receive_inbound_blob(
+        self,
+        *,
+        ticket: str,
+        expected_node_id: str,
+        expected_size: int,
+        max_bytes: int,
+        timeout: float,
+        inbox: Optional[str] = None,
+    ) -> bytes:
+        try:
+            from . import blobsd as iroh_blobsd
+        except ImportError:
+            import blobsd as iroh_blobsd
+        if self.blobsd_config is None:
+            raise iroh_blobsd.BlobsdReceiveError("fetch_failed")
+        if not isinstance(inbox, str) or not inbox:
+            info = self._sidecar_inbound_info()
+            if info is None:
+                raise iroh_blobsd.BlobsdReceiveError("fetch_failed")
+            inbox = info[1]
+        return await iroh_blobsd.receive(
+            self.blobsd_config.socket_path,
+            ticket=ticket,
+            expected_node_id=expected_node_id,
+            expected_size=expected_size,
+            max_bytes=max_bytes,
+            inbox=inbox,
+            timeout=timeout,
+        )
 
     def files_status(self) -> str:
         if self.blobsd_config is None:
@@ -649,6 +927,102 @@ def _session_source(adapter: Any, session: transport.StreamSession) -> Any:
         return _stream_source(adapter, session)
     except Exception:
         return None
+
+
+def _event_session_key(event: Any) -> Optional[str]:
+    source = read_field(event, "source")
+    for holder in (event, source):
+        value = read_field(holder, "session_key")
+        if isinstance(value, str) and value:
+            return value
+    metadata = read_field(event, "metadata")
+    if isinstance(metadata, Mapping):
+        value = metadata.get("session_key")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _event_chat_id(event: Any) -> Optional[str]:
+    source = read_field(event, "source")
+    value = read_field(source, "chat_id") or read_field(event, "chat_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _derive_session_key(
+    adapter: Any, source: Any, event: Any
+) -> Optional[str]:
+    accessor = getattr(adapter, "_source_session_key", None)
+    if callable(accessor):
+        try:
+            value = accessor(source)
+        except Exception:
+            value = None
+        if isinstance(value, str) and value:
+            return value
+    event_accessor = getattr(adapter, "_event_session_key", None)
+    if callable(event_accessor):
+        try:
+            value = event_accessor(event)
+        except Exception:
+            value = None
+        if isinstance(value, str) and value:
+            return value
+    return _event_session_key(event)
+
+
+async def _await_if_needed(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _interrupt_call_arguments(
+    interrupt: Any,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    try:
+        parameters = inspect.signature(interrupt).parameters
+    except (TypeError, ValueError):
+        return (), {}
+    has_var_kw = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    positional: list[Any] = []
+    kwargs: dict[str, Any] = {}
+    message = parameters.get("message")
+    if message is not None:
+        if message.kind is inspect.Parameter.POSITIONAL_ONLY:
+            positional.append("")
+        else:
+            kwargs["message"] = ""
+    elif has_var_kw:
+        kwargs["message"] = ""
+    hard_cancel = parameters.get("hard_cancel")
+    if hard_cancel is not None:
+        if hard_cancel.kind is not inspect.Parameter.POSITIONAL_ONLY:
+            kwargs["hard_cancel"] = True
+    elif has_var_kw:
+        kwargs["hard_cancel"] = True
+    return tuple(positional), kwargs
+
+
+async def _call_seam(
+    func: Any, variants: tuple[tuple[tuple[Any, ...], dict[str, Any]], ...]
+) -> Any:
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        args, kwargs = variants[0]
+        return await _await_if_needed(func(*args, **kwargs))
+    for args, kwargs in variants:
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError:
+            continue
+        return await _await_if_needed(func(*args, **kwargs))
+    args, kwargs = variants[0]
+    return await _await_if_needed(func(*args, **kwargs))
 
 
 def _session_write_guarded() -> Any:
@@ -851,6 +1225,7 @@ def build_prompt_handler(
         service.bind_ui_session(session)
         hermes_session_id = _hermes_session_id(adapter, source)
         service.bind_ui_session(session, hermes_session_id)
+        turn = service._remember_active_turn(session, adapter, source, event)
 
         try:
             await adapter.handle_message(event)
@@ -860,6 +1235,7 @@ def build_prompt_handler(
                 session, _hermes_session_id(adapter, source)
             )
         except Exception:
+            service._forget_active_turn(session.chat_id, turn=turn)
             logger.exception("iroh prompt submission failed")
             await session.fail(transport.ERR_INTERNAL)
 
@@ -985,6 +1361,29 @@ def build_adapter_class(
 
         async def _response_metadata(self, session: Any) -> dict:
             return await collect_response_metadata(self, session)
+
+        async def on_processing_start(self, event: Any) -> None:
+            service.mark_processing_started(event)
+            parent = getattr(super(), "on_processing_start", None)
+            if callable(parent):
+                await _await_if_needed(parent(event))
+
+        async def on_processing_complete(
+            self, event: Any, outcome: Any = None
+        ) -> None:
+            try:
+                parent = getattr(super(), "on_processing_complete", None)
+                if callable(parent):
+                    await _call_seam(
+                        parent,
+                        (
+                            ((event, outcome), {}),
+                            ((event,), {"outcome": outcome}),
+                            ((event,), {}),
+                        ),
+                    )
+            finally:
+                service.mark_processing_completed(event, outcome)
 
     return IrohChannelAdapter
 

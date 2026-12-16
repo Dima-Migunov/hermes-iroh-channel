@@ -27,7 +27,7 @@ async def run_documented_walkthrough(
     options: dict = {
         "preset": iroh.preset_minimal(),
         "bind_addr": "127.0.0.1:0",
-        "alpns": [b"iroh-channel/2"],
+        "alpns": [b"iroh-channel/3"],
         "relay_mode": iroh.RelayMode.disabled(),
     }
     if secret_key is not None:
@@ -37,7 +37,7 @@ async def run_documented_walkthrough(
     try:
         addr = iroh.EndpointTicket.from_string(ticket).endpoint_addr()
 
-        conn = await client.connect(addr, b"iroh-channel/2")
+        conn = await client.connect(addr, b"iroh-channel/3")
         bi = await conn.open_bi()
         send, recv = bi.send(), bi.recv()
 
@@ -129,7 +129,7 @@ def test_readme_walkthrough_uses_the_same_calls():
         "iroh.iroh_ffi.uniffi_set_event_loop",
         "iroh.Endpoint.bind(",
         "iroh.EndpointTicket.from_string(ticket).endpoint_addr()",
-        'await client.connect(addr, b"iroh-channel/2")',
+        'await client.connect(addr, b"iroh-channel/3")',
         "await conn.open_bi()",
         '{"type": "prompt", "session_id": "default", "text": "hello"}',
         "await send.finish()",

@@ -602,6 +602,81 @@ async def test_client_stop_reading_releases_session_before_turn_timeout(tmp_path
         await client_endpoint.close()
 
 
+async def test_client_stop_holds_slot_while_cancellation_settles(tmp_path):
+    started = asyncio.Event()
+    hook_entered = asyncio.Event()
+    release_hook = asyncio.Event()
+    stopped_sessions: list[str] = []
+
+    async def on_client_stop(session):
+        stopped_sessions.append(session.chat_id)
+        hook_entered.set()
+        await release_hook.wait()
+
+    async def handler(session, text):
+        if text == "first":
+            await session.append("first")
+            started.set()
+            await asyncio.Event().wait()
+        await session.append("after")
+        await session.finish()
+
+    server, client_endpoint, _server_id, client_id = await make_endpoints(
+        tmp_path,
+        turn_timeout=60.0,
+        on_client_stop=on_client_stop,
+    )
+    server.set_prompt_handler(handler)
+    client = None
+    racing = None
+    retry = None
+    try:
+        await server.start()
+        client = await Client.dial(client_endpoint, _addr(server))
+        await client.send_prompt("first", session_id="s")
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await client.recv.stop(0)
+        await asyncio.wait_for(hook_entered.wait(), timeout=10)
+
+        racing = await Client.dial(client_endpoint, _addr(server))
+        await racing.send_prompt("second", session_id="s")
+        frames = await racing.read_frames_until_terminal()
+        assert frames == [
+            {"type": "error", "message": transport.ERR_SESSION_BUSY}
+        ]
+        await racing.close()
+        racing = None
+        assert len(server._sessions) == 1
+        assert stopped_sessions == [transport.make_chat_id(client_id, "s")]
+
+        release_hook.set()
+        for _ in range(300):
+            if not server._sessions:
+                break
+            await asyncio.sleep(0.01)
+        assert server._sessions == {}
+
+        retry = await Client.dial(client_endpoint, _addr(server))
+        await retry.send_prompt("third", session_id="s")
+        retry_frames = await retry.read_frames_until_terminal()
+        assert [frame["type"] for frame in retry_frames] == [
+            "start",
+            "delta",
+            "done",
+        ]
+        assert retry_frames[1]["content"] == "after"
+    finally:
+        release_hook.set()
+        if racing is not None:
+            await racing.close()
+        if retry is not None:
+            await retry.close()
+        if client is not None:
+            await client.close()
+        await server.stop()
+        await client_endpoint.close()
+
+
 async def test_revocation_rejects_the_next_stream_on_an_open_connection(
     tmp_path,
 ):
@@ -793,5 +868,154 @@ async def test_a_small_admission_cap_keeps_the_endpoint_healthy(tmp_path):
         }
         await client.close()
     finally:
+        await server.stop()
+        await client_endpoint.close()
+
+
+async def test_blob_attachment_roundtrip_over_iroh_endpoint(tmp_path):
+    sidecar_node = "c" * 64
+    calls = []
+    received = []
+
+    async def fetch(**kwargs):
+        calls.append(kwargs)
+        return b"blob-data"
+
+    async def handler(session, text, attachments):
+        received.append((text, attachments))
+        await session.finish()
+
+    server, client_endpoint, _server_id, client_id = await make_endpoints(
+        tmp_path
+    )
+    server.blobs_in_probe = lambda: (sidecar_node, str(tmp_path / "inbox"))
+    server.blobs_receive = fetch
+    server.set_prompt_handler(handler)
+    hello_client = None
+    prompt_client = None
+    try:
+        await server.start()
+        hello_client = await Client.dial(client_endpoint, _addr(server))
+        await hello_client.send.write_all(
+            json.dumps(
+                {
+                    "type": "hello",
+                    "protocol": 4,
+                    "features": ["blobs-in"],
+                }
+            ).encode()
+            + b"\n"
+        )
+        await hello_client.send.finish()
+        hello = await hello_client.read_frame()
+        assert "blobs-in" in hello["features"]
+        assert hello["blobs_node_id"] == sidecar_node
+        assert str(tmp_path / "inbox") not in json.dumps(hello)
+        await hello_client.close()
+        hello_client = None
+
+        prompt_client = await Client.dial(client_endpoint, _addr(server))
+        prompt = {
+            "type": "prompt",
+            "session_id": "blob",
+            "text": "",
+            "attachments": [
+                {
+                    "id": "b1",
+                    "name": "b.bin",
+                    "mime": "application/octet-stream",
+                    "size": 9,
+                    "ticket": "OPAQUE-TICKET",
+                }
+            ],
+        }
+        await prompt_client.send.write_all(
+            json.dumps(prompt).encode() + b"\n"
+        )
+        await prompt_client.send.finish()
+        frames = await prompt_client.read_frames_until_terminal()
+
+        assert [frame["type"] for frame in frames] == ["start", "done"]
+        assert len(received) == 1
+        text, attachments = received[0]
+        assert text == ""
+        assert [(a.metadata.id, a.data) for a in attachments] == [
+            ("b1", b"blob-data")
+        ]
+        assert all(a.metadata.ticket is None for a in attachments)
+        assert calls[0]["expected_node_id"] == client_id
+        assert calls[0]["ticket"] == "OPAQUE-TICKET"
+        assert calls[0]["expected_size"] == 9
+        assert b"OPAQUE-TICKET" not in b"".join(prompt_client._buffer)
+    finally:
+        if hello_client is not None:
+            await hello_client.close()
+        if prompt_client is not None:
+            await prompt_client.close()
+        await server.stop()
+        await client_endpoint.close()
+
+
+async def test_inline_attachment_fallback_without_sidecar_over_iroh(tmp_path):
+    received = []
+
+    async def handler(session, text, attachments):
+        received.append((text, attachments))
+        await session.finish()
+
+    server, client_endpoint, _server_id, _client_id = await make_endpoints(
+        tmp_path
+    )
+    server.blobs_in_probe = None
+    server.set_prompt_handler(handler)
+    hello_client = None
+    prompt_client = None
+    try:
+        await server.start()
+        hello_client = await Client.dial(client_endpoint, _addr(server))
+        await hello_client.send.write_all(
+            json.dumps({"type": "hello", "protocol": 4}).encode() + b"\n"
+        )
+        await hello_client.send.finish()
+        hello = await hello_client.read_frame()
+        assert "blobs-in" not in hello["features"]
+        assert "blobs_node_id" not in hello
+        await hello_client.close()
+        hello_client = None
+
+        prompt_client = await Client.dial(client_endpoint, _addr(server))
+        prompt = {
+            "type": "prompt",
+            "session_id": "inline",
+            "text": "",
+            "attachments": [
+                {
+                    "id": "a1",
+                    "name": "a.txt",
+                    "mime": "text/plain",
+                    "size": 5,
+                }
+            ],
+        }
+        await prompt_client.send.write_all(
+            json.dumps(prompt).encode()
+            + b"\n"
+            + json.dumps(
+                {"type": "attachment", "id": "a1", "data": "aGVsbG8="}
+            ).encode()
+            + b"\n"
+        )
+        await prompt_client.send.finish()
+        frames = await prompt_client.read_frames_until_terminal()
+
+        assert [frame["type"] for frame in frames] == ["start", "done"]
+        assert [(a.metadata.id, a.data) for a in received[0][1]] == [
+            ("a1", b"hello")
+        ]
+    finally:
+        if hello_client is not None:
+            await hello_client.close()
+        if prompt_client is not None:
+            await prompt_client.close()
         await server.stop()
         await client_endpoint.close()

@@ -29,12 +29,15 @@ from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
-ALPN = b"iroh-channel/2"
-HELLO_PROTOCOL = 3
+ALPN = b"iroh-channel/3"
+HELLO_PROTOCOL = 4
 HELLO_FEATURES = ("attachments", "generative-ui", "ui-control")
 # Server-advertised capability (and client-advertised opt-in) for outbound
 # file delivery over the `serve_files` tool + `file_ref` frames.
 BLOBS_OUT_FEATURE = "blobs-out"
+# Server-advertised capability (and client-advertised opt-in) for inbound
+# attachments fetched by the sidecar over iroh-blobs.
+BLOBS_IN_FEATURE = "blobs-in"
 DEFAULT_SESSION_ID = "default"
 
 MAX_PROMPT_BYTES = 64 * 1024
@@ -78,6 +81,7 @@ MAX_MODEL_ID = 256
 MAX_MODEL_CURRENT = 256
 MAX_MODEL_TOTAL = 1_000_000
 MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
+MAX_ATTACHMENT_TICKET_BYTES = 4096
 ATTACHMENT_CLIENT_CHUNK_BYTES = 36 * 1024
 PROMPT_READ_CHUNK = 4096
 
@@ -87,6 +91,7 @@ ATTACHMENT_UPLOAD_TIMEOUT = 120.0
 DEFAULT_TURN_TIMEOUT = 600.0
 MIN_TURN_TIMEOUT = 1.0
 MAX_TURN_TIMEOUT = 86400.0
+DEFAULT_CLIENT_STOP_TIMEOUT = 5.0
 DEFAULT_MAX_CONNECTIONS = 64
 DEFAULT_MAX_STREAMS_PER_CONNECTION = 8
 DEFAULT_MAX_TOTAL_STREAMS = 64
@@ -111,6 +116,7 @@ ERR_RATE_LIMITED = "rate_limited"
 ERR_RESPONSE_TOO_LARGE = "response_too_large"
 ERR_INVALID_ATTACHMENT = "invalid_attachment"
 ERR_ATTACHMENT_TOO_LARGE = "attachment_too_large"
+ERR_ATTACHMENT_TRANSFER_FAILED = "attachment_transfer_failed"
 ERR_ATTACHMENT_REJECTED = "attachment_rejected"
 ERR_MODEL_CATALOG_UNAVAILABLE = "model_catalog_unavailable"
 ERR_SESSION_DELETE_UNAVAILABLE = "session_delete_unavailable"
@@ -128,6 +134,7 @@ ERROR_VALUES = frozenset(
         ERR_RESPONSE_TOO_LARGE,
         ERR_INVALID_ATTACHMENT,
         ERR_ATTACHMENT_TOO_LARGE,
+        ERR_ATTACHMENT_TRANSFER_FAILED,
         ERR_ATTACHMENT_REJECTED,
         ERR_MODEL_CATALOG_UNAVAILABLE,
         ERR_SESSION_DELETE_UNAVAILABLE,
@@ -811,6 +818,7 @@ class Attachment:
     name: str
     mime: str
     size: int
+    ticket: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1291,6 +1299,9 @@ def parse_hello(
     raw: bytes,
     *,
     blobs_out: bool = False,
+    blobs_in_node_id: Optional[str] = None,
+    blobs_in: Any = None,
+    blobs_node_id: Optional[str] = None,
     models: bool = False,
     session_delete: bool = False,
 ) -> dict:
@@ -1309,19 +1320,32 @@ def parse_hello(
     # `blobs-out` advertised exactly when a healthy sidecar backs it.
     if blobs_out:
         features.append(BLOBS_OUT_FEATURE)
-    if models:
-        features.append(MODEL_CATALOG_FEATURE)
-    if session_delete:
-        features.append(SESSION_DELETE_FEATURE)
-    return {
+    hello: dict = {
         "type": "hello",
         "protocol": HELLO_PROTOCOL,
         "features": features,
     }
+    candidate: Any = blobs_in_node_id
+    if blobs_in is False:
+        candidate = None
+    elif candidate is None and isinstance(blobs_in, str):
+        candidate = blobs_in
+    elif candidate is None and isinstance(blobs_node_id, str):
+        candidate = blobs_node_id
+    if isinstance(candidate, str):
+        normalized = candidate.strip().lower()
+        if _NODE_ID_RE.fullmatch(normalized):
+            features.append(BLOBS_IN_FEATURE)
+            hello["blobs_node_id"] = normalized
+    if models:
+        features.append(MODEL_CATALOG_FEATURE)
+    if session_delete:
+        features.append(SESSION_DELETE_FEATURE)
+    return hello
 
 
 def hello_requests_commands(raw: bytes) -> bool:
-    """True when a protocol-3 hello opts in to the command catalog."""
+    """True when a protocol-4 hello opts in to the command catalog."""
     try:
         payload = _decode_json_object(raw, limit=MAX_PROMPT_BYTES, what="hello")
     except PromptError:
@@ -1330,7 +1354,7 @@ def hello_requests_commands(raw: bytes) -> bool:
 
 
 def parse_hello_client_features(raw: bytes) -> tuple[str, ...]:
-    """Features a protocol-3 client advertises in its hello; unknown ignored."""
+    """Features a protocol-4 client advertises in its hello; unknown ignored."""
     try:
         payload = _decode_json_object(raw, limit=MAX_PROMPT_BYTES, what="hello")
     except PromptError:
@@ -1402,9 +1426,29 @@ def _parse_attachments(value: Any) -> tuple[Attachment, ...]:
             raise PromptError(
                 ERR_ATTACHMENT_TOO_LARGE, "attachments exceed the total size limit"
             )
+        ticket: Optional[str] = None
+        if "ticket" in item:
+            ticket_value = item["ticket"]
+            if (
+                not isinstance(ticket_value, str)
+                or not ticket_value
+                or len(ticket_value) > MAX_ATTACHMENT_TICKET_BYTES
+                or any(
+                    ord(character) < 0x21 or ord(character) > 0x7E
+                    for character in ticket_value
+                )
+            ):
+                raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment ticket")
+            ticket = ticket_value
         seen_ids.add(attachment_id)
         attachments.append(
-            Attachment(id=attachment_id, name=name, mime=mime, size=size)
+            Attachment(
+                id=attachment_id,
+                name=name,
+                mime=mime,
+                size=size,
+                ticket=ticket,
+            )
         )
     return tuple(attachments)
 
@@ -1487,6 +1531,9 @@ class LineReader:
     def __init__(self, recv: Any) -> None:
         self._recv = recv
         self._buffer = bytearray()
+
+    def has_buffered_line(self) -> bool:
+        return self._buffer.find(b"\n") >= 0
 
     async def read_line(
         self,
@@ -1578,19 +1625,80 @@ def parse_attachment_chunk(raw: bytes) -> tuple[str, bytes]:
     return attachment_id, decoded
 
 
+_INVALID_BLOB_ERROR_CODES = frozenset(
+    {"invalid_ticket", "node_mismatch", "size_mismatch", "hash_mismatch"}
+)
+
+
+def _blob_fetch_error_code(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str):
+        text = str(exc).strip()
+        code = text if len(text) <= 64 else ""
+    if code in _INVALID_BLOB_ERROR_CODES:
+        return ERR_INVALID_ATTACHMENT
+    if code == "timeout":
+        return ERR_TIMEOUT
+    if code == "too_large":
+        return ERR_ATTACHMENT_TOO_LARGE
+    return ERR_ATTACHMENT_TRANSFER_FAILED
+
+
+async def _fetch_blob_attachment(
+    attachment: Attachment,
+    deadline: float,
+    fetch_blob: Optional[Callable[[Attachment, float], Awaitable[bytes]]],
+) -> bytes:
+    if fetch_blob is None:
+        raise PromptError(
+            ERR_ATTACHMENT_TRANSFER_FAILED, "blob attachment fetch unavailable"
+        )
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise PromptError(ERR_TIMEOUT, "attachment upload deadline exceeded")
+    try:
+        data = await asyncio.wait_for(
+            fetch_blob(attachment, remaining), timeout=remaining
+        )
+    except PromptError:
+        raise
+    except asyncio.TimeoutError as exc:
+        raise PromptError(
+            ERR_TIMEOUT, "blob attachment fetch deadline exceeded"
+        ) from exc
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise PromptError(
+            _blob_fetch_error_code(exc), "blob attachment fetch failed"
+        ) from None
+    if not isinstance(data, (bytes, bytearray)) or len(data) != attachment.size:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "blob attachment size mismatch")
+    return bytes(data)
+
+
 async def assemble_attachments(
     reader: LineReader,
     attachments: tuple[Attachment, ...],
     deadline: float,
+    *,
+    fetch_blob: Optional[Callable[[Attachment, float], Awaitable[bytes]]] = None,
 ) -> tuple[AttachmentData, ...]:
     if not attachments:
         return ()
-    by_id = {item.id: item for item in attachments}
-    buffers = {item.id: bytearray() for item in attachments}
+    inline = tuple(item for item in attachments if item.ticket is None)
+    blob_ids = {item.id for item in attachments if item.ticket is not None}
+    by_id = {item.id: item for item in inline}
+    buffers = {item.id: bytearray() for item in inline}
     completed: set[str] = set()
-    while len(completed) < len(attachments):
+    while len(completed) < len(inline):
         raw = await read_attachment_line(reader, deadline)
         attachment_id, data = parse_attachment_chunk(raw)
+        if attachment_id in blob_ids:
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT,
+                "inline chunk for blob attachment",
+            )
         if attachment_id not in by_id or attachment_id in completed:
             raise PromptError(ERR_INVALID_ATTACHMENT, "unknown or completed attachment id")
         buffer = buffers[attachment_id]
@@ -1599,14 +1707,31 @@ async def assemble_attachments(
         buffer.extend(data)
         if len(buffer) == by_id[attachment_id].size:
             completed.add(attachment_id)
-    # Protocol 3: after the complete attachment set, the client may send
+    result: list[AttachmentData] = []
+    if blob_ids and reader.has_buffered_line():
+        raise PromptError(
+            ERR_INVALID_ATTACHMENT,
+            "unexpected frame before blob attachments completed",
+        )
+    for item in attachments:
+        if item.ticket is not None:
+            data = await _fetch_blob_attachment(item, deadline, fetch_blob)
+            if blob_ids and reader.has_buffered_line():
+                raise PromptError(
+                    ERR_INVALID_ATTACHMENT,
+                    "unexpected frame before blob attachments completed",
+                )
+        else:
+            data = bytes(buffers[item.id])
+        metadata = Attachment(
+            id=item.id, name=item.name, mime=item.mime, size=item.size
+        )
+        result.append(AttachmentData(metadata=metadata, data=data))
+    # Protocol 4: after the complete attachment set, the client may send
     # correlated ui_response control frames on the same stream, so no EOF is
     # required here. Trailing garbage is handled by the control reader
     # (unknown frames are ignored); unknown/invalid chunks are rejected above.
-    return tuple(
-        AttachmentData(metadata=item, data=bytes(buffers.pop(item.id)))
-        for item in attachments
-    )
+    return tuple(result)
 
 
 async def read_prompt_line(
@@ -2015,9 +2140,13 @@ class ChannelServer:
         relay: Optional[RelayConfig] = None,
         prompt_handler: Optional[PromptHandler] = None,
         on_session_end: Optional[Callable[[StreamSession], None]] = None,
+        on_client_stop: Optional[
+            Callable[[StreamSession], Awaitable[Any]]
+        ] = None,
         bind_addr: Optional[str] = None,
         preset: Any = None,
         turn_timeout: float = DEFAULT_TURN_TIMEOUT,
+        client_stop_timeout: float = DEFAULT_CLIENT_STOP_TIMEOUT,
         prompt_timeout: float = PROMPT_TIMEOUT,
         max_prompt_bytes: int = MAX_PROMPT_BYTES,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
@@ -2036,16 +2165,25 @@ class ChannelServer:
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
+        if not math.isfinite(client_stop_timeout) or client_stop_timeout <= 0:
+            raise ValueError("client_stop_timeout must be positive")
         self.key_store = key_store if key_store is not None else NodeKeyStore()
         self.allowlist = allowlist if allowlist is not None else Allowlist()
         self.relay = relay
         self.prompt_handler = prompt_handler
         self.on_session_end = on_session_end
-        # Protocol-3 control channel: called with (session, ui_response) for
+        self.on_client_stop = on_client_stop
+        self.client_stop_timeout = client_stop_timeout
+        # Protocol-4 control channel: called with (session, ui_response) for
         # valid correlated client frames; unknown/malformed frames are dropped.
         self.on_ui_response: Optional[Callable[[StreamSession, dict], None]] = None
         # Called at each hello; True ⇒ advertise `blobs-out` + serve_files.
         self.blobs_out_probe: Optional[Callable[[], bool]] = None
+        # Called at each hello; returns (node_id, inbox) while the inbound
+        # sidecar is ready over the expected blobs ALPN, else None.
+        self.blobs_in_probe: Optional[Callable[[], Any]] = None
+        # Fetches one declared blob attachment through the sidecar client.
+        self.blobs_receive: Optional[Callable[..., Awaitable[bytes]]] = None
         # Called only for a hello that opts in with `"commands":true`; returns
         # registry-shaped entries. The transport bounds and trims them.
         self.command_catalog_provider: Optional[Callable[[], Any]] = None
@@ -2089,6 +2227,7 @@ class ChannelServer:
         self._node_streams: dict[str, int] = {}
         self._node_prompt_times: dict[str, deque[float]] = {}
         self._blobs_out_clients: dict[str, set[int]] = {}
+        self._blobs_in_clients: dict[str, set[int]] = {}
         # Mutual hello features per node id: connection key -> negotiated set.
         self._feature_clients: dict[str, dict[int, frozenset[str]]] = {}
         self._handshake_semaphore: Optional[asyncio.Semaphore] = None
@@ -2273,6 +2412,7 @@ class ChannelServer:
             self._node_streams.clear()
             self._node_prompt_times.clear()
             self._blobs_out_clients.clear()
+            self._blobs_in_clients.clear()
             self._feature_clients.clear()
             self._handshake_semaphore = None
 
@@ -2388,6 +2528,14 @@ class ChannelServer:
         if not clients:
             self._blobs_out_clients.pop(remote_id, None)
 
+    def _drop_blobs_in_client(self, remote_id: str, connection_key: int) -> None:
+        clients = self._blobs_in_clients.get(remote_id)
+        if clients is None:
+            return
+        clients.discard(connection_key)
+        if not clients:
+            self._blobs_in_clients.pop(remote_id, None)
+
     def _drop_feature_client(self, remote_id: str, connection_key: int) -> None:
         clients = self._feature_clients.get(remote_id)
         if clients is None:
@@ -2456,6 +2604,7 @@ class ChannelServer:
         finally:
             connection_state["closed"] = True
             self._drop_blobs_out_client(remote_id, connection_state["key"])
+            self._drop_blobs_in_client(remote_id, connection_state["key"])
             self._drop_feature_client(remote_id, connection_state["key"])
 
     async def _reject_stream(self, bi_stream: Any) -> None:
@@ -2491,6 +2640,111 @@ class ChannelServer:
             return bool(probe())
         except Exception:
             return False
+
+    def _blobs_in_available(self) -> Optional[tuple[str, str]]:
+        probe = self.blobs_in_probe
+        if probe is None:
+            return None
+        try:
+            result = probe()
+        except Exception:
+            return None
+        if result is None:
+            return None
+        node_id: Any = None
+        inbox: Any = None
+        if isinstance(result, dict):
+            node_id = result.get("node_id")
+            inbox = result.get("inbox")
+        elif isinstance(result, (tuple, list)) and len(result) == 2:
+            node_id, inbox = result
+        else:
+            return None
+        if not isinstance(node_id, str) or not isinstance(inbox, str):
+            return None
+        normalized = node_id.strip().lower()
+        if not _NODE_ID_RE.fullmatch(normalized) or not inbox:
+            return None
+        return normalized, inbox
+
+    async def _assemble_with_upload_cancel(
+        self,
+        reader: LineReader,
+        attachments: tuple[Attachment, ...],
+        deadline: float,
+        *,
+        fetch_blob: Optional[Callable[[Attachment, float], Awaitable[bytes]]],
+        send: Any,
+    ) -> Optional[tuple[AttachmentData, ...]]:
+        assemble_task = asyncio.create_task(
+            assemble_attachments(
+                reader, attachments, deadline, fetch_blob=fetch_blob
+            )
+        )
+        stopped_task = asyncio.create_task(self._watch_send_stopped(send))
+        try:
+            done, _pending = await asyncio.wait(
+                {assemble_task, stopped_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stopped_task in done and not stopped_task.cancelled():
+                logger.debug(
+                    "iroh client stopped during attachment upload; discarding"
+                )
+                return None
+            if assemble_task in done:
+                return assemble_task.result()
+            return None
+        finally:
+            for task in (assemble_task, stopped_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                assemble_task, stopped_task, return_exceptions=True
+            )
+
+    async def _fetch_blob_for_node(
+        self,
+        attachment: Attachment,
+        timeout: float,
+        remote_id: str,
+    ) -> bytes:
+        receive = self.blobs_receive
+        if receive is None:
+            raise PromptError(
+                ERR_ATTACHMENT_TRANSFER_FAILED,
+                "blob attachment fetch unavailable",
+            )
+        blobs_in = self._blobs_in_available()
+        if blobs_in is None:
+            raise PromptError(
+                ERR_ATTACHMENT_TRANSFER_FAILED,
+                "blob sidecar unavailable",
+            )
+        inbox = blobs_in[1]
+        kwargs = {
+            "ticket": attachment.ticket,
+            "expected_node_id": remote_id,
+            "expected_size": attachment.size,
+            "max_bytes": attachment.size,
+            "timeout": timeout,
+            "inbox": inbox,
+        }
+        try:
+            signature = inspect.signature(receive)
+        except (TypeError, ValueError):
+            return await receive(**kwargs)
+        parameters = signature.parameters
+        if not any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            kwargs = {
+                name: value
+                for name, value in kwargs.items()
+                if name in parameters
+            }
+        return await receive(**kwargs)
 
     def _bounded_command_catalog(self, features: list[str]) -> list[dict]:
         provider = self.command_catalog_provider
@@ -2620,9 +2874,11 @@ class ChannelServer:
         prompt_received_at = asyncio.get_running_loop().time()
         try:
             blobs_out = self._blobs_out_available()
+            blobs_in = self._blobs_in_available()
             hello = parse_hello(
                 raw,
                 blobs_out=blobs_out,
+                blobs_in_node_id=blobs_in[0] if blobs_in is not None else None,
                 models=self.model_catalog_provider is not None,
                 session_delete=self.session_delete_handler is not None,
             )
@@ -2655,6 +2911,15 @@ class ChannelServer:
                 self._drop_blobs_out_client(remote_id, connection_state["key"])
             else:
                 self._drop_blobs_out_client(remote_id, 0)
+            # Mutual `blobs-in` opt-in, tracked per authenticated node.
+            if blobs_in is not None and BLOBS_IN_FEATURE in client_features:
+                if connection_state is None or not connection_state["closed"]:
+                    key = 0 if connection_state is None else connection_state["key"]
+                    self._blobs_in_clients.setdefault(remote_id, set()).add(key)
+            elif connection_state is not None:
+                self._drop_blobs_in_client(remote_id, connection_state["key"])
+            else:
+                self._drop_blobs_in_client(remote_id, 0)
             await self._send_final(send, hello)
             return
         try:
@@ -2683,6 +2948,12 @@ class ChannelServer:
         if not self._authorize_stream(remote_id):
             await self._send_error(send, ERR_UNAUTHORIZED)
             return
+        has_blob_attachments = any(
+            attachment.ticket is not None for attachment in prompt.attachments
+        )
+        if has_blob_attachments and not self._blobs_in_clients.get(remote_id):
+            await self._send_error(send, ERR_INVALID_ATTACHMENT)
+            return
         if not self._record_prompt_attempt(remote_id):
             await self._send_error(send, ERR_RATE_LIMITED)
             return
@@ -2697,12 +2968,24 @@ class ChannelServer:
         if prompt.attachments:
             self._upload_reservations.add(chat_id)
             try:
+                fetch_blob = None
+                if has_blob_attachments:
+                    async def fetch_blob(attachment, timeout):
+                        return await self._fetch_blob_for_node(
+                            attachment, timeout, remote_id
+                        )
+
                 try:
-                    attachment_data = await assemble_attachments(
+                    assembled = await self._assemble_with_upload_cancel(
                         reader,
                         prompt.attachments,
                         prompt_received_at + ATTACHMENT_UPLOAD_TIMEOUT,
+                        fetch_blob=fetch_blob,
+                        send=send,
                     )
+                    if assembled is None:
+                        return
+                    attachment_data = assembled
                 except PromptError as exc:
                     await self._send_error(send, exc.code)
                     return
@@ -2732,6 +3015,7 @@ class ChannelServer:
             and self._blobs_out_available()
         )
         self._sessions[chat_id] = session
+        client_stopped = False
         try:
             await session.start()
             if handler is None:
@@ -2744,7 +3028,7 @@ class ChannelServer:
             )
             stopped_task = asyncio.create_task(self._watch_send_stopped(send))
             finished_task = asyncio.create_task(session.finished.wait())
-            # Protocol-3 control reader: starts only after the complete request
+            # Protocol-4 control reader: starts only after the complete request
             # and attachment upload; stops at terminal/disconnect/cancel/timeout.
             if "ui-control" in session.negotiated_features:
                 control_task = asyncio.create_task(
@@ -2755,7 +3039,7 @@ class ChannelServer:
                     self._drain_until_eof(recv, session)
                 )
             try:
-                await self._wait_for_session_end(
+                client_stopped = await self._wait_for_session_end(
                     session, finished_task, stopped_task
                 )
             finally:
@@ -2763,6 +3047,10 @@ class ChannelServer:
                     task.cancel()
                 if not handler_task.done():
                     handler_task.cancel()
+                if client_stopped:
+                    # Suppress every write before awaiting cancellation, while
+                    # the slot stays reserved for this stopped session.
+                    session.cancel()
                 await asyncio.gather(
                     handler_task,
                     finished_task,
@@ -2770,6 +3058,8 @@ class ChannelServer:
                     control_task,
                     return_exceptions=True,
                 )
+                if client_stopped:
+                    await self._notify_client_stop(session)
         finally:
             if self._sessions.get(chat_id) is session:
                 self._sessions.pop(chat_id, None)
@@ -2867,12 +3157,13 @@ class ChannelServer:
         session: "StreamSession",
         finished_task: asyncio.Task,
         stopped_task: asyncio.Task,
-    ) -> None:
+    ) -> bool:
         """End the turn on a terminal frame, a client stop, or the turn timeout.
 
         A client that closes the receive side sends no protocol frame, so the
-        send stream is the only signal it left. Watching it releases the
-        session slot immediately instead of holding it until the turn timeout.
+        send stream is the only signal it left. Returns True only for a client
+        stop, which the caller answers by holding the slot while the async
+        cancellation hook settles within its bound.
         """
         done, _pending = await asyncio.wait(
             {finished_task, stopped_task},
@@ -2880,11 +3171,47 @@ class ChannelServer:
             return_when=asyncio.FIRST_COMPLETED,
         )
         if finished_task in done or session.terminal:
-            return
+            return False
         if stopped_task in done:
-            logger.debug("iroh client stopped the stream; releasing session")
-            return
+            logger.debug("iroh client stopped the stream; cancelling session")
+            return True
         await session.fail(ERR_TIMEOUT)
+        return False
+
+    async def _notify_client_stop(self, session: StreamSession) -> None:
+        hook = self.on_client_stop
+        if hook is None:
+            return
+
+        async def _invoke() -> Any:
+            result = hook(session)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        hook_task = asyncio.create_task(_invoke())
+        try:
+            done, _pending = await asyncio.wait(
+                {hook_task}, timeout=self.client_stop_timeout
+            )
+        except asyncio.CancelledError:
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+            logger.info("iroh audit: client stop hook reason=cancelled")
+            raise
+        if not done:
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+            logger.info("iroh audit: client stop hook reason=timeout")
+            return
+        if hook_task.cancelled():
+            logger.info("iroh audit: client stop hook reason=cancelled")
+            return
+        exc = hook_task.exception()
+        if exc is not None:
+            logger.info(
+                "iroh audit: client stop hook reason=%s", type(exc).__name__
+            )
 
     async def _run_handler(
         self,

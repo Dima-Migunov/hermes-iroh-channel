@@ -242,6 +242,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "iroh-blobs",
+ "n0-future",
  "serde",
  "serde_json",
  "tokio",

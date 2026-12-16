@@ -39,12 +39,39 @@ DEFAULT_BLOBSD_SOCKET_NAME = "blobsd.sock"
 
 CONTROL_MAX_BYTES = 256 * 1024
 CONTROL_TIMEOUT = 5.0
+RECEIVE_TIMEOUT = 120.0
+MAX_TICKET_BYTES = 4096
+MAX_INBOUND_RECEIVE_BYTES = 25 * 1024 * 1024
 
 MIME_DEFAULT = "application/octet-stream"
+
+RECEIVE_ERROR_CODES = frozenset(
+    {
+        "invalid_ticket",
+        "node_mismatch",
+        "size_mismatch",
+        "hash_mismatch",
+        "too_large",
+        "timeout",
+        "busy",
+        "unsafe_scratch",
+        "fetch_failed",
+        "io_error",
+        "invalid_response",
+    }
+)
 
 
 class BlobsdError(Exception):
     """Sidecar control-channel or configuration error (no secrets in message)."""
+
+
+class BlobsdReceiveError(BlobsdError):
+    """Inbound receive failure carrying a stable code (never a ticket)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -184,6 +211,205 @@ async def ticket(socket_path: Path, relpath: str, *, timeout: float = CONTROL_TI
     if not isinstance(ticket_value, str) or not ticket_value:
         raise BlobsdError("sidecar returned no ticket")
     return resp
+
+
+# ---------------------------------------------------------------------------
+# Inbound blob receive (scratch confinement + cleanup)
+# ---------------------------------------------------------------------------
+
+def _check_private_stat(info: os.stat_result) -> None:
+    if hasattr(os, "getuid"):
+        if info.st_uid != os.getuid():
+            raise BlobsdReceiveError("invalid_response")
+        if info.st_mode & 0o077:
+            raise BlobsdReceiveError("invalid_response")
+
+
+def _resolve_private_inbox(inbox: Path | str) -> Path:
+    try:
+        info = os.lstat(inbox)
+    except (OSError, TypeError, ValueError) as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise BlobsdReceiveError("invalid_response")
+    _check_private_stat(info)
+    try:
+        resolved = Path(inbox).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    return resolved
+
+
+def _resolve_scratch_path(value: Any, inbox: Path) -> Path:
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\x00" in value
+        or len(value) > 4096
+    ):
+        raise BlobsdReceiveError("invalid_response")
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        raise BlobsdReceiveError("invalid_response")
+    try:
+        info = os.lstat(candidate)
+    except OSError as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise BlobsdReceiveError("invalid_response")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    try:
+        relative = resolved.relative_to(inbox)
+    except ValueError as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    if not relative.parts:
+        raise BlobsdReceiveError("invalid_response")
+    try:
+        resolved_info = os.lstat(resolved)
+    except OSError as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    if (
+        stat.S_ISLNK(resolved_info.st_mode)
+        or not stat.S_ISREG(resolved_info.st_mode)
+        or (resolved_info.st_dev, resolved_info.st_ino)
+        != (info.st_dev, info.st_ino)
+    ):
+        raise BlobsdReceiveError("invalid_response")
+    try:
+        _check_private_stat(resolved_info)
+    except BlobsdReceiveError:
+        # The path is a regular file inside the private inbox; remove it on
+        # refusal so no scratch data is left behind.
+        try:
+            os.unlink(str(resolved))
+        except OSError:
+            pass
+        raise
+    return resolved
+
+
+def _read_and_delete_scratch(
+    path: Path, *, expected_size: int, max_bytes: int
+) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise BlobsdReceiveError("invalid_response") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BlobsdReceiveError("invalid_response")
+        _check_private_stat(info)
+        if info.st_size > max_bytes:
+            raise BlobsdReceiveError("size_mismatch")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise BlobsdReceiveError("size_mismatch")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if total != expected_size or len(data) != expected_size:
+        raise BlobsdReceiveError("size_mismatch")
+    return data
+
+
+async def receive(
+    socket_path: Path,
+    ticket: str,
+    expected_node_id: str,
+    expected_size: int,
+    max_bytes: int,
+    inbox: Path | str,
+    *,
+    timeout: float = RECEIVE_TIMEOUT,
+) -> bytes:
+    """Fetch one ticket blob through the sidecar and return its verified bytes.
+
+    The returned scratch path is confined to the sidecar-reported private inbox,
+    read with owner-only checks, and deleted on every exit path. Tickets never
+    appear in exceptions or logs.
+    """
+    if (
+        not isinstance(ticket, str)
+        or not ticket
+        or len(ticket) > MAX_TICKET_BYTES
+        or any(ord(char) < 0x21 or ord(char) > 0x7E for char in ticket)
+    ):
+        raise BlobsdReceiveError("invalid_ticket")
+    if not isinstance(expected_node_id, str):
+        raise BlobsdReceiveError("node_mismatch")
+    normalized_node = expected_node_id.strip().lower()
+    if len(normalized_node) != 64 or any(
+        char not in "0123456789abcdef" for char in normalized_node
+    ):
+        raise BlobsdReceiveError("node_mismatch")
+    if (
+        type(expected_size) is not int
+        or type(max_bytes) is not int
+        or expected_size <= 0
+        or max_bytes <= 0
+        or expected_size > max_bytes
+        or max_bytes > MAX_INBOUND_RECEIVE_BYTES
+    ):
+        raise BlobsdReceiveError("too_large")
+    try:
+        request_timeout = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise BlobsdReceiveError("timeout") from exc
+    if not request_timeout > 0:
+        raise BlobsdReceiveError("timeout")
+    timeout_ms = max(1, min(int(request_timeout * 1000), 120_000))
+    request = {
+        "type": "receive",
+        "ticket": ticket,
+        "expected_node_id": normalized_node,
+        "expected_size": expected_size,
+        "max_bytes": max_bytes,
+        "timeout_ms": timeout_ms,
+    }
+    try:
+        resp = await asyncio.wait_for(
+            control_request(socket_path, request, timeout=request_timeout + 1.0),
+            timeout=request_timeout,
+        )
+    except asyncio.TimeoutError as exc:
+        raise BlobsdReceiveError("timeout") from exc
+    except BlobsdError as exc:
+        raise BlobsdReceiveError("fetch_failed") from exc
+    if resp.get("ok") is not True:
+        error = resp.get("error")
+        code = error if isinstance(error, str) and error in RECEIVE_ERROR_CODES else "fetch_failed"
+        raise BlobsdReceiveError(code)
+    inbox_real = _resolve_private_inbox(inbox)
+    scratch = _resolve_scratch_path(resp.get("path"), inbox_real)
+    try:
+        size_value = resp.get("size")
+        if (
+            type(size_value) is not int
+            or size_value <= 0
+            or size_value > max_bytes
+            or size_value != expected_size
+        ):
+            raise BlobsdReceiveError("size_mismatch")
+        return _read_and_delete_scratch(
+            scratch, expected_size=expected_size, max_bytes=max_bytes
+        )
+    finally:
+        try:
+            os.unlink(str(scratch))
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------

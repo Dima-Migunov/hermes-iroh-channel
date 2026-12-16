@@ -52,6 +52,11 @@ blobsd --root /path/to/files \
   key changes the node id.
 - `--socket`: loopback-only control socket, owner-only `0600`. Unix-domain
   socket. systemd example: `systemd/blobsd.service`.
+- `--inbox`: private owner-only (`0700`) inbound scratch inbox outside the
+  served root; defaults to `<state>/blobsd-inbox`. Stale files are removed on
+  startup and it is never reachable through outbound `ticket` resolution.
+- `--inbound-store`: private owner-only (`0700`) inbound blob store outside the
+  served root; defaults to `<state>/blobsd-inbound-store`. Cleared on startup.
 - `--allowlist`: shared channel allowlist; fail-closed (absent/empty/unparseable
   + unset `HERMES_IROH_ALLOWLIST` ⇒ no client accepted); re-read on
   mtime/size change; `HERMES_IROH_ALLOWLIST` env is unioned.
@@ -59,10 +64,16 @@ blobsd --root /path/to/files \
 ## Control protocol (loopback, length-prefixed JSON)
 
 4-byte big-endian length + UTF-8 JSON. `ping` →
-`{ok, version, alpn, node_id, root}`; `ticket {relpath}` →
-`{ok, relpath, path, size, ticket}` (error otherwise). `ticket` is a bearer
-credential; never log it. Blobs ALPN served: see `ping.alpn`
-(`/iroh-bytes/4` for iroh-blobs 0.105).
+`{ok, version, alpn, node_id, root, inbox}`; `ticket {relpath}` →
+`{ok, relpath, path, size, ticket}`; `receive {ticket, expected_node_id,
+expected_size, max_bytes, timeout_ms?}` → `{ok, path, size}` or
+`{ok:false, error}`. `receive` verifies the ticket is a raw blob for the
+expected authenticated client node, fetches it over iroh-blobs into the
+inbound store with a progress cap, timeout, and concurrency bound, verifies
+hash and declared size, exports a unique owner-only (`0600`) scratch file into
+`inbox`, and aborts/removes partial data on cancellation or error. Errors use
+stable codes and never echo a ticket. `ticket` is a bearer credential; never log
+it. Blobs ALPN served: see `ping.alpn` (`/iroh-bytes/4` for iroh-blobs 0.105).
 
 ## Install with the plugin
 

@@ -534,6 +534,10 @@ class BlobsdManager:
     def describe(self) -> str:
         return self._status.describe()
 
+    def sidecar_info(self) -> dict:
+        """Last successful ping info (never contains tickets)."""
+        return dict(self._info) if isinstance(self._info, dict) else {}
+
     def trusts_node(self, node_id: Any) -> bool:
         if not isinstance(node_id, str) or not node_id:
             return False
@@ -673,6 +677,7 @@ class BlobsdManager:
         if not isinstance(pid, int):
             return
         self._pin_trust(info)
+        self._info = info
         self._adopted_pid = pid
         self._status = BlobsdStatus(
             state="ready",
@@ -693,11 +698,13 @@ class BlobsdManager:
                 self._remove_marker()
                 return
             try:
-                await asyncio.to_thread(
+                refreshed = await asyncio.to_thread(
                     iroh_blobsd.ping_sync,
                     Path(self.config.socket_path),
                     timeout=EXTERNAL_PING_TIMEOUT,
                 )
+                if isinstance(refreshed, dict):
+                    self._info = refreshed
             except Exception:
                 self._status = BlobsdStatus(
                     state="unavailable", mode="managed", reason="sidecar unreachable"
@@ -742,11 +749,13 @@ class BlobsdManager:
             except asyncio.CancelledError:
                 return
             try:
-                await asyncio.to_thread(
+                refreshed = await asyncio.to_thread(
                     iroh_blobsd.ping_sync,
                     Path(self.config.socket_path),
                     timeout=EXTERNAL_PING_TIMEOUT,
                 )
+                if isinstance(refreshed, dict):
+                    self._info = refreshed
             except Exception:
                 self._status = BlobsdStatus(
                     state="unavailable",

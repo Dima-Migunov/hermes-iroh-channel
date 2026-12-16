@@ -1,4 +1,4 @@
-"""Protocol-3 UI control frame and lifecycle tests."""
+"""Protocol-4 UI control frame and lifecycle tests."""
 
 from __future__ import annotations
 
@@ -19,26 +19,27 @@ def _encode(obj) -> bytes:
     return json.dumps(obj).encode("utf-8") + b"\n"
 
 
-def test_protocol3_constants():
-    assert transport.ALPN == b"iroh-channel/2"
-    assert transport.HELLO_PROTOCOL == 3
+def test_protocol4_constants():
+    assert transport.ALPN == b"iroh-channel/3"
+    assert transport.HELLO_PROTOCOL == 4
     assert transport.HELLO_FEATURES == ("attachments", "generative-ui", "ui-control")
 
 
-def test_parse_hello_protocol3():
+def test_parse_hello_protocol4():
     frame = transport.parse_hello(
-        _encode({"type": "hello", "protocol": 3})
+        _encode({"type": "hello", "protocol": 4})
     )
     assert frame == {
         "type": "hello",
-        "protocol": 3,
+        "protocol": 4,
         "features": ["attachments", "generative-ui", "ui-control"],
     }
 
 
-def test_parse_hello_rejects_protocol2():
+@pytest.mark.parametrize("protocol", [1, 2, 3])
+def test_parse_hello_rejects_unsupported_protocol(protocol):
     with pytest.raises(transport.PromptError):
-        transport.parse_hello(_encode({"type": "hello", "protocol": 2}))
+        transport.parse_hello(_encode({"type": "hello", "protocol": protocol}))
 
 
 def test_ui_frame_limit_is_256kib():
@@ -226,7 +227,7 @@ NODE = "a" * 64
 
 async def _advertise(server, *features):
     hello = _FakeBi(
-        _encode({"type": "hello", "protocol": 3, "features": list(features)})
+        _encode({"type": "hello", "protocol": 4, "features": list(features)})
     )
     await server._serve_stream(hello, NODE)
 

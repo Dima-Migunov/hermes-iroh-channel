@@ -141,7 +141,7 @@ def test_delete_request_rejects_invalid_session_ids(session_id):
     [
         b'{"type":"prompt","text":"hi"}\n',
         b'{"type":"models"}\n',
-        b'{"type":"hello","protocol":3}\n',
+        b'{"type":"hello","protocol":4}\n',
     ],
 )
 def test_non_delete_frames_are_not_claimed_by_the_parser(raw):
@@ -167,9 +167,9 @@ def test_oversized_delete_request_is_rejected():
 
 
 def test_hello_advertises_session_delete_only_when_available():
-    plain = transport.parse_hello(b'{"type":"hello","protocol":3}\n')
+    plain = transport.parse_hello(b'{"type":"hello","protocol":4}\n')
     with_delete = transport.parse_hello(
-        b'{"type":"hello","protocol":3}\n', session_delete=True
+        b'{"type":"hello","protocol":4}\n', session_delete=True
     )
 
     assert transport.SESSION_DELETE_FEATURE == "session-delete"
@@ -187,12 +187,12 @@ async def test_server_hello_advertises_session_delete_only_with_a_handler(
 ):
     server = make_server(tmp_path)
 
-    plain = FakeBi(b'{"type":"hello","protocol":3}\n')
+    plain = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(plain, NODE_A)
     assert "session-delete" not in plain.frames()[0]["features"]
 
     server.session_delete_handler = delete_handler()
-    featured = FakeBi(b'{"type":"hello","protocol":3}\n')
+    featured = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(featured, NODE_A)
     assert featured.frames()[0]["features"] == [
         "attachments",
@@ -604,7 +604,7 @@ async def test_connect_advertises_session_delete_only_with_accessors(
     assert await without.connect() is True
     server = service.server
     assert server.session_delete_handler is None
-    plain = FakeBi(b'{"type":"hello","protocol":3}\n')
+    plain = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(plain, NODE_A)
     assert "session-delete" not in plain.frames()[0]["features"]
 
@@ -612,7 +612,7 @@ async def test_connect_advertises_session_delete_only_with_accessors(
     with_accessors._session_store = FakeRoutingStore({})
     assert await with_accessors.connect() is True
     assert server.session_delete_handler is not None
-    featured = FakeBi(b'{"type":"hello","protocol":3}\n')
+    featured = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(featured, NODE_A)
     assert featured.frames()[0]["features"] == [
         "attachments",

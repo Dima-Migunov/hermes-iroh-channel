@@ -63,20 +63,21 @@ def test_documented_frame_examples_are_single_line_objects():
 
 
 def test_documented_hello_examples_match_the_codec():
-    lines = json_lines(section(readme_text(), "### Protocol-3 capability hello"))
+    lines = json_lines(section(readme_text(), "### Protocol-4 capability hello"))
 
     assert lines == [
-        '{"type":"hello","protocol":3}',
-        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}',
-        '{"type":"hello","protocol":3,"commands":true}',
-        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
-        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","models"]}',
-        '{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","session-delete"]}',
+        '{"type":"hello","protocol":4}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"]}',
+        '{"type":"hello","protocol":4,"commands":true}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models"]}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","session-delete"]}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in"],"blobs_node_id":"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"}',
     ]
     response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
     assert json.loads(lines[1]) == response == {
         "type": "hello",
-        "protocol": 3,
+        "protocol": 4,
         "features": ["attachments", "generative-ui", "ui-control"],
     }
     assert transport.hello_requests_commands(lines[2].encode("utf-8") + b"\n")
@@ -99,6 +100,10 @@ def test_documented_hello_examples_match_the_codec():
     )
     assert json.loads(lines[5]) == transport.parse_hello(
         lines[0].encode("utf-8") + b"\n", session_delete=True
+    )
+    assert json.loads(lines[6]) == transport.parse_hello(
+        lines[0].encode("utf-8") + b"\n",
+        blobs_in_node_id="3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
     )
 
 
@@ -194,6 +199,7 @@ def test_every_documented_error_value_is_implemented():
         transport.ERR_INVALID_PROMPT,
         transport.ERR_INVALID_ATTACHMENT,
         transport.ERR_ATTACHMENT_TOO_LARGE,
+        transport.ERR_ATTACHMENT_TRANSFER_FAILED,
         transport.ERR_ATTACHMENT_REJECTED,
         transport.ERR_PROMPT_TOO_LARGE,
         transport.ERR_SESSION_BUSY,
@@ -251,6 +257,10 @@ def test_documented_limits_match_constants():
     )
     assert (
         f"| Client raw attachment chunk | {transport.ATTACHMENT_CLIENT_CHUNK_BYTES // 1024} KiB |"
+        in text
+    )
+    assert (
+        f"| Attachment ticket | {transport.MAX_ATTACHMENT_TICKET_BYTES} bytes |"
         in text
     )
     assert (
@@ -390,12 +400,12 @@ def test_readme_compatibility_matrix_matches_supported_behaviors():
             continue
         cells = [cell.strip() for cell in line.replace("`", "").split("|")[1:-1]]
         row = " ".join(" ".join(cells).split())
-        if row.startswith(("Protocol 3", "Older")):
+        if row.startswith(("Protocol 4", "Older")):
             rows.add(row)
     assert rows == {
-        "Protocol 3 Protocol 3 Hello advertises attachments, generative-ui, and ui-control; text, attachments, and same-turn UI calls work",
-        "Protocol 3 Older The ALPN handshake fails; the client must show a paired-release notice",
-        "Older Protocol 3 The ALPN handshake fails; the server invokes no prompt handler",
+        "Protocol 4 Protocol 4 Hello advertises attachments, generative-ui, and ui-control; text, attachments, same-turn UI calls, and sidecar blob attachments (blobs-in) work when available",
+        "Protocol 4 Older The ALPN handshake fails; the client must show a paired-release notice",
+        "Older Protocol 4 The ALPN handshake fails; the server invokes no prompt handler",
         "Older Older Behavior follows that older pair's own contract",
     }
 
@@ -425,5 +435,7 @@ def test_readme_documents_inbound_attachments_and_optional_outbound_delivery():
     assert "serve_files" in prose
     assert "file_ref" in prose
     assert "blobs-out" in prose
+    assert "blobs-in" in prose
+    assert "attachment_transfer_failed" in prose
     assert "no attachments" not in prose
     assert "attachments are not supported" not in prose

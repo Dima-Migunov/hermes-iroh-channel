@@ -574,6 +574,42 @@ class FakeSend:
         return [json.loads(chunk.decode("utf-8")) for chunk in self.chunks]
 
 
+class StoppableFakeSend(FakeSend):
+    def __init__(self) -> None:
+        super().__init__()
+        self._stopped = asyncio.Event()
+
+    async def stopped(self) -> None:
+        await self._stopped.wait()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+
+class OneShotRecv:
+    def __init__(self, payload: bytes) -> None:
+        self.payload: bytes | None = payload
+
+    async def read(self, size_limit: int) -> bytes:
+        if self.payload is None:
+            return b""
+        data, self.payload = self.payload, None
+        assert len(data) <= size_limit
+        return data
+
+
+class OneShotBi:
+    def __init__(self, send, recv) -> None:
+        self._send = send
+        self._recv = recv
+
+    def send(self):
+        return self._send
+
+    def recv(self):
+        return self._recv
+
+
 class FakeSource:
     def __init__(self, **kwargs) -> None:
         self.__dict__.update(kwargs)
@@ -604,6 +640,78 @@ class FakeAdapterBase:
         self.submitted.append(event)
 
 
+class CancellationFakeAdapterBase(FakeAdapterBase):
+    """Contract-shaped Hermes adapter seams for client-stop cancellation."""
+
+    def __init__(self, config, platform) -> None:
+        super().__init__(config, platform)
+        self.activity_calls: list[tuple] = []
+        self.cancel_processing_calls: list[tuple] = []
+        self.processing_starts: list = []
+        self.processing_completes: list[tuple] = []
+
+    def _source_session_key(self, source) -> str:
+        return "agent:main:iroh:dm:" + source.chat_id
+
+    async def interrupt_session_activity(
+        self, session_key, chat_id, metadata=None
+    ) -> None:
+        self.activity_calls.append((session_key, chat_id, metadata))
+
+    async def cancel_session_processing(
+        self, session_key, release_guard=True, discard_pending=True
+    ) -> None:
+        self.cancel_processing_calls.append(
+            (session_key, release_guard, discard_pending)
+        )
+
+    async def on_processing_start(self, event) -> None:
+        self.processing_starts.append(event)
+
+    async def on_processing_complete(self, event, outcome=None) -> None:
+        self.processing_completes.append((event, outcome))
+
+
+class InterruptAgent:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def interrupt(
+        self,
+        message=None,
+        *,
+        hard_cancel=False,
+        tool_reason=None,
+        require_generation=None,
+    ) -> None:
+        self.calls.append(
+            {
+                "message": message,
+                "hard_cancel": hard_cancel,
+                "tool_reason": tool_reason,
+                "require_generation": require_generation,
+            }
+        )
+
+
+class LegacyInterruptAgent:
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def interrupt(self) -> None:
+        self.calls.append(())
+
+
+async def wait_until(predicate, timeout: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition was not met in time")
+
+
 class FakeSendResult:
     def __init__(self, success: bool, message_id=None, error=None) -> None:
         self.success = success
@@ -628,11 +736,11 @@ def make_service(tmp_path) -> gateway_adapter.ChannelService:
     )
 
 
-def make_adapter(tmp_path):
+def make_adapter(tmp_path, base=FakeAdapterBase):
     service = make_service(tmp_path)
     adapter_class = gateway_adapter.build_adapter_class(
         service,
-        FakeAdapterBase,
+        base,
         "iroh",
         FakeSendResult,
         FakeEvent,
@@ -3267,6 +3375,433 @@ async def test_slash_command_reply_finalizes_without_notify(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# Client stop: active Hermes turn cancellation
+# --------------------------------------------------------------------------- #
+
+
+async def test_cancel_active_turn_interrupts_live_agent_and_activity(tmp_path):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="conv-cancel")
+    agent = InterruptAgent()
+    adapter.gateway_runner = FakeRunner({session.chat_id: agent})
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+    await adapter.on_processing_start(event)
+    assert adapter.processing_starts == [event]
+    turn = service._active_turns[session.chat_id]
+    assert turn.processing_started is True
+    assert turn.session_key == "agent:main:iroh:dm:" + session.chat_id
+
+    cancel_task = asyncio.create_task(
+        service.cancel_active_turn(session.chat_id)
+    )
+    await wait_until(lambda: bool(agent.calls))
+    assert agent.calls == [
+        {
+            "message": "",
+            "hard_cancel": True,
+            "tool_reason": None,
+            "require_generation": None,
+        }
+    ]
+    assert adapter.activity_calls == [
+        ("agent:main:iroh:dm:" + session.chat_id, session.chat_id, None)
+    ]
+    assert adapter.cancel_processing_calls == []
+    assert not cancel_task.done()
+
+    await adapter.on_processing_complete(event, outcome="cancelled")
+    result = await asyncio.wait_for(cancel_task, timeout=2)
+
+    assert result == "cancelled"
+    assert adapter.processing_completes == [(event, "cancelled")]
+    assert len(agent.calls) == 1
+
+
+async def test_cancel_active_turn_legacy_agent_signature(tmp_path):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="legacy-agent")
+    agent = LegacyInterruptAgent()
+    adapter.gateway_runner = FakeRunner({session.chat_id: agent})
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+
+    cancel_task = asyncio.create_task(
+        service.cancel_active_turn(session.chat_id)
+    )
+    await wait_until(lambda: bool(agent.calls))
+    await adapter.on_processing_complete(event)
+    result = await asyncio.wait_for(cancel_task, timeout=2)
+
+    assert result == "cancelled"
+    assert agent.calls == [()]
+    assert len(adapter.activity_calls) == 1
+
+
+async def test_cancel_active_turn_before_agent_cancels_processing(tmp_path):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="pre-agent")
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+    key = "agent:main:iroh:dm:" + session.chat_id
+
+    cancel_task = asyncio.create_task(
+        service.cancel_active_turn(session.chat_id)
+    )
+    await wait_until(lambda: bool(adapter.cancel_processing_calls))
+    assert adapter.activity_calls == [(key, session.chat_id, None)]
+    assert adapter.cancel_processing_calls == [(key, True, False)]
+    await adapter.on_processing_complete(event)
+    result = await asyncio.wait_for(cancel_task, timeout=2)
+
+    assert result == "cancelled"
+
+
+async def test_cancel_active_turn_is_bounded_without_cancellation_seam(
+    tmp_path,
+):
+    adapter, service = make_adapter(tmp_path)
+    service.cancel_timeout = 0.05
+    session, _send = make_session(tmp_path, session_id="no-seam")
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await service.cancel_active_turn(session.chat_id)
+    elapsed = loop.time() - started
+
+    assert result == "timeout"
+    assert elapsed < 1.0
+    assert await service.cancel_active_turn(session.chat_id) == "timeout"
+    await adapter.on_processing_complete(event)
+    assert adapter.submitted == [event]
+
+
+async def test_cancel_active_turn_isolates_seam_errors(tmp_path, caplog):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="seam-errors")
+    agent = SimpleNamespace()
+    adapter.gateway_runner = FakeRunner({session.chat_id: agent})
+
+    async def failing_interrupt(message=None, *, hard_cancel=False):
+        raise RuntimeError("secret-prompt-content")
+
+    async def failing_activity(session_key, chat_id, metadata=None):
+        raise ValueError("secret-prompt-content")
+
+    agent.interrupt = failing_interrupt
+    adapter.interrupt_session_activity = failing_activity
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+
+    with caplog.at_level("INFO", logger="gateway_adapter"):
+        cancel_task = asyncio.create_task(
+            service.cancel_active_turn(session.chat_id)
+        )
+        await wait_until(
+            lambda: "client stop activity reason=ValueError" in caplog.text
+        )
+        await adapter.on_processing_complete(event)
+        result = await asyncio.wait_for(cancel_task, timeout=2)
+
+    assert result == "cancelled"
+    assert "client stop interrupt reason=RuntimeError" in caplog.text
+    assert "secret-prompt-content" not in caplog.text
+
+
+async def test_cancel_active_turn_isolates_pre_agent_seam_errors(
+    tmp_path, caplog
+):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="pre-agent-errors")
+    calls: list[str] = []
+
+    async def failing_activity(session_key, chat_id, metadata=None):
+        calls.append("activity")
+        raise RuntimeError("secret-prompt-content")
+
+    async def failing_processing(
+        session_key, release_guard=True, discard_pending=True
+    ):
+        calls.append("processing")
+        raise RuntimeError("secret-prompt-content")
+
+    adapter.interrupt_session_activity = failing_activity
+    adapter.cancel_session_processing = failing_processing
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+
+    with caplog.at_level("INFO", logger="gateway_adapter"):
+        cancel_task = asyncio.create_task(
+            service.cancel_active_turn(session.chat_id)
+        )
+        await wait_until(lambda: calls == ["activity", "processing"])
+        await adapter.on_processing_complete(event)
+        result = await asyncio.wait_for(cancel_task, timeout=2)
+
+    assert result == "cancelled"
+    assert "client stop activity reason=RuntimeError" in caplog.text
+    assert "client stop processing reason=RuntimeError" in caplog.text
+    assert "secret-prompt-content" not in caplog.text
+
+
+async def test_cancel_active_turn_is_idempotent_for_race_and_duplicates(
+    tmp_path,
+):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="idempotent")
+    agent = InterruptAgent()
+    adapter.gateway_runner = FakeRunner({session.chat_id: agent})
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+
+    first = asyncio.create_task(service.cancel_active_turn(session.chat_id))
+    await wait_until(lambda: bool(agent.calls))
+    second = asyncio.create_task(service.cancel_active_turn(session.chat_id))
+    await asyncio.sleep(0)
+    assert len(agent.calls) == 1
+    await adapter.on_processing_complete(event)
+    results = await asyncio.wait_for(
+        asyncio.gather(first, second), timeout=2
+    )
+
+    assert results == ["cancelled", "cancelled"]
+    assert len(agent.calls) == 1
+    assert len(adapter.activity_calls) == 1
+    assert await service.cancel_active_turn(session.chat_id) == "cancelled"
+    assert len(agent.calls) == 1
+
+
+async def test_cancel_active_turn_after_completion_does_not_interrupt(
+    tmp_path,
+):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    session, _send = make_session(tmp_path, session_id="completed")
+    agent = InterruptAgent()
+    adapter.gateway_runner = FakeRunner({session.chat_id: agent})
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(session, "work")
+    event = adapter.submitted[-1]
+    await adapter.on_processing_complete(event)
+
+    result = await service.cancel_active_turn(session.chat_id)
+
+    assert result == "completed"
+    assert await service.cancel_active_turn(session.chat_id) == "completed"
+    assert agent.calls == []
+    assert adapter.activity_calls == []
+    assert adapter.cancel_processing_calls == []
+
+
+async def test_cancel_active_turn_is_scoped_to_one_session(tmp_path):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    first_session, _first_send = make_session(
+        tmp_path, session_id="scoped-one"
+    )
+    second_session, _second_send = make_session(
+        tmp_path, session_id="scoped-two"
+    )
+    first_agent = InterruptAgent()
+    second_agent = InterruptAgent()
+    adapter.gateway_runner = FakeRunner(
+        {
+            first_session.chat_id: first_agent,
+            second_session.chat_id: second_agent,
+        }
+    )
+    handler = gateway_adapter.build_prompt_handler(
+        service, adapter, FakeEvent
+    )
+    await handler(first_session, "first")
+    await handler(second_session, "second")
+    first_event = adapter.submitted[0]
+    second_event = adapter.submitted[1]
+
+    cancel_task = asyncio.create_task(
+        service.cancel_active_turn(first_session.chat_id)
+    )
+    await wait_until(lambda: bool(first_agent.calls))
+
+    assert second_agent.calls == []
+    assert adapter.activity_calls == [
+        (
+            "agent:main:iroh:dm:" + first_session.chat_id,
+            first_session.chat_id,
+            None,
+        )
+    ]
+    assert adapter.cancel_processing_calls == []
+    assert second_session.chat_id in service._active_turns
+    assert second_event is adapter.submitted[1]
+
+    await adapter.on_processing_complete(first_event)
+    assert await asyncio.wait_for(cancel_task, timeout=2) == "cancelled"
+    assert second_agent.calls == []
+
+
+def test_derive_session_key_falls_back_to_the_event():
+    adapter = FakeAdapterBase(None, "iroh")
+    source = FakeSource(chat_id="n:conv")
+    event = FakeEvent(source=source, session_key="event-session-key")
+
+    assert gateway_adapter._derive_session_key(adapter, source, event) == (
+        "event-session-key"
+    )
+    assert gateway_adapter._derive_session_key(
+        adapter, source, FakeEvent(source=source)
+    ) is None
+
+
+async def test_client_stop_cancels_turn_and_isolates_late_output(tmp_path):
+    adapter, service = make_adapter(
+        tmp_path, CancellationFakeAdapterBase
+    )
+    server = transport.ChannelServer(
+        key_store=service.key_store,
+        allowlist=allow_node_allowlist(tmp_path),
+        turn_timeout=5.0,
+        prompt_handler=gateway_adapter.build_prompt_handler(
+            service, adapter, FakeEvent
+        ),
+        on_client_stop=service._on_client_stop,
+        on_session_end=service._release_session_state,
+    )
+    service.server = server
+    adapter._server = server
+    session_id = "conv-stop"
+    chat_id = transport.make_chat_id(NODE_A, session_id)
+    send = StoppableFakeSend()
+    prompt = json.dumps(
+        {"type": "prompt", "session_id": session_id, "text": "first"}
+    ).encode() + b"\n"
+    bi = OneShotBi(send, OneShotRecv(prompt))
+    serving = asyncio.create_task(server._serve_stream(bi, NODE_A))
+    try:
+        await wait_until(lambda: bool(adapter.submitted))
+        event = adapter.submitted[0]
+        await adapter.on_processing_start(event)
+        await wait_until(
+            lambda: server.session_for(chat_id) is not None
+        )
+        session = server.session_for(chat_id)
+        assert session is not None
+        pending = service.begin_ui_call(session, "", "call_1", "prompt_user")
+        assert pending is not None
+        await adapter.send(chat_id, "partial\n")
+        await wait_until(
+            lambda: [f["type"] for f in send.frames()]
+            == ["start", "delta"]
+        )
+
+        send.stop()
+        await wait_until(lambda: bool(adapter.activity_calls))
+        assert pending.future.done() is True
+        assert pending.future.result()["ok"] is False
+        assert server.session_for(chat_id) is session
+        assert session.cancelled is True
+        assert not serving.done()
+
+        frames_before = send.frames()
+        late = await adapter.send(
+            chat_id, "late output", metadata={"notify": True}
+        )
+        assert late.success is True
+        assert send.frames() == frames_before
+        assert service.router._last == {}
+
+        await adapter.on_processing_complete(event, outcome="cancelled")
+        await asyncio.wait_for(serving, timeout=2)
+    finally:
+        if not serving.done():
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+
+    assert server._sessions == {}
+    assert service._active_turns == {}
+    assert service.core.ui.sessions == {}
+    assert service.core.ui.pending == {}
+    assert service.router._last == {}
+    assert send.frames() == frames_before
+    assert send.closed is True
+
+    no_stream = await adapter.send(chat_id, "older late output", metadata={"notify": True})
+    assert no_stream.success is False
+    assert send.frames() == frames_before
+
+    new_send = FakeSend()
+    new_session, _ = make_session(
+        tmp_path, session_id=session_id
+    )
+    new_session._send = new_send
+    await register_session(adapter, service, new_session)
+    result = await adapter.send(
+        chat_id, "fresh answer", metadata={"notify": True}
+    )
+    assert result.success is True
+    assert [frame["type"] for frame in new_send.frames()] == [
+        "start",
+        "delta",
+        "done",
+    ]
+    assert new_send.frames()[1] == {"type": "delta", "content": "fresh answer"}
+
+
+async def test_service_start_wires_client_stop_hook(tmp_path, monkeypatch):
+    service = make_service(tmp_path)
+
+    async def fake_start(server_self):
+        server_self._endpoint = object()
+
+    monkeypatch.setattr(transport.ChannelServer, "start", fake_start)
+    server = await service.start()
+    try:
+        assert callable(server.on_client_stop)
+        assert server.on_client_stop == service._on_client_stop
+    finally:
+        await server.stop()
+
+
+# --------------------------------------------------------------------------- #
 # send / edit_message mapping
 # --------------------------------------------------------------------------- #
 
@@ -3955,7 +4490,7 @@ async def test_info_survives_unreadable_key_and_still_reports_facts(
     assert "node id: unavailable" in text
     assert "endpoint: not running" in text
     assert "ticket: unavailable" in text
-    assert "alpn: iroh-channel/2" in text
+    assert "alpn: iroh-channel/3" in text
     assert "allowlist entries: 0" in text
     assert f"state dir: {state_dir}" in text.splitlines()
     assert "hint:" in text
@@ -4656,3 +5191,210 @@ def test_module_imports_without_hermes():
         if line.startswith(("import ", "from ")) and "transport" not in line
     ]
     assert all("gateway" not in line for line in top_level)
+
+
+# --------------------------------------------------------------------------- #
+# Inbound blob sidecar probing and wiring (`blobs-in`)
+# --------------------------------------------------------------------------- #
+
+SIDECAR_NODE = "c" * 64
+INBOX_PATH = "/private/state/blobsd-inbox"
+
+
+class _BlobsSidecarManager:
+    def __init__(
+        self,
+        *,
+        ready: bool = True,
+        info: dict | None = None,
+        ready_error: Exception | None = None,
+        info_error: Exception | None = None,
+    ) -> None:
+        self.ready = ready
+        self.info = info if info is not None else {
+            "version": "0.1.0",
+            "alpn": "/iroh-bytes/4",
+            "node_id": SIDECAR_NODE,
+            "root": "/srv/files",
+            "inbox": INBOX_PATH,
+        }
+        self.ready_error = ready_error
+        self.info_error = info_error
+        self.started = False
+        self.stopped = False
+
+    def is_ready(self) -> bool:
+        if self.ready_error is not None:
+            raise self.ready_error
+        return self.ready
+
+    def sidecar_info(self) -> dict:
+        if self.info_error is not None:
+            raise self.info_error
+        return dict(self.info)
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+def _blobs_in_service(tmp_path, manager):
+    import blobsd
+
+    service = make_service(tmp_path)
+    service.allowlist = allow_node_allowlist(tmp_path)
+    service.blobsd_config = blobsd.BlobsdConfig(
+        files_dir=tmp_path / "files",
+        socket_path=tmp_path / "blobsd.sock",
+    )
+    service.blobsd_manager = manager
+    return service
+
+
+async def test_blobs_in_probe_requires_ready_sidecar_expected_alpn_and_identity(
+    tmp_path,
+):
+    service = _blobs_in_service(tmp_path, _BlobsSidecarManager())
+    assert service.blobs_in_available() is True
+    assert service.blobs_in_probe() == (SIDECAR_NODE, INBOX_PATH)
+
+    for manager in (
+        None,
+        _BlobsSidecarManager(ready=False),
+        _BlobsSidecarManager(ready_error=RuntimeError("boom")),
+        _BlobsSidecarManager(info_error=RuntimeError("boom")),
+        _BlobsSidecarManager(info={"alpn": "/wrong", "node_id": SIDECAR_NODE, "inbox": INBOX_PATH}),
+        _BlobsSidecarManager(info={"alpn": "/iroh-bytes/4", "node_id": "bad", "inbox": INBOX_PATH}),
+        _BlobsSidecarManager(info={"alpn": "/iroh-bytes/4", "node_id": SIDECAR_NODE}),
+        _BlobsSidecarManager(info={"alpn": "/iroh-bytes/4", "node_id": SIDECAR_NODE, "inbox": ""}),
+    ):
+        service.blobsd_manager = manager
+        assert service.blobs_in_probe() is None
+        assert service.blobs_in_available() is False
+
+
+async def test_blobs_in_probe_falls_back_to_manager_info_attr(tmp_path):
+    class OldManager:
+        def __init__(self):
+            self._info = {
+                "alpn": "/iroh-bytes/4",
+                "node_id": SIDECAR_NODE,
+                "inbox": INBOX_PATH,
+            }
+
+        def is_ready(self):
+            return True
+
+    service = _blobs_in_service(tmp_path, OldManager())
+    assert service.blobs_in_probe() == (SIDECAR_NODE, INBOX_PATH)
+
+
+async def test_service_start_wires_blobs_in_and_hello_hides_inbox(
+    tmp_path, monkeypatch
+):
+    service = _blobs_in_service(tmp_path, _BlobsSidecarManager())
+
+    async def fake_start(server_self):
+        server_self._endpoint = object()
+
+    monkeypatch.setattr(transport.ChannelServer, "start", fake_start)
+    server = await service.start()
+    try:
+        assert server.blobs_in_probe == service.blobs_in_probe
+        assert server.blobs_receive == service.receive_inbound_blob
+        send = FakeSend()
+        hello = OneShotBi(
+            send, OneShotRecv(b'{"type":"hello","protocol":4}\n')
+        )
+        await server._serve_stream(hello, NODE_A)
+        frame = send.frames()[0]
+        assert "blobs-in" in frame["features"]
+        assert frame["blobs_node_id"] == SIDECAR_NODE
+        assert INBOX_PATH not in json.dumps(frame)
+    finally:
+        await service.stop()
+
+
+async def test_service_start_omits_blobs_in_when_sidecar_unavailable(
+    tmp_path, monkeypatch
+):
+    for manager in (
+        None,
+        _BlobsSidecarManager(ready=False),
+        _BlobsSidecarManager(
+            info={"alpn": "/wrong", "node_id": SIDECAR_NODE, "inbox": INBOX_PATH}
+        ),
+    ):
+        service = _blobs_in_service(tmp_path, manager)
+
+        async def fake_start(server_self):
+            server_self._endpoint = object()
+
+        monkeypatch.setattr(transport.ChannelServer, "start", fake_start)
+        server = await service.start()
+        try:
+            send = FakeSend()
+            hello = OneShotBi(
+                send, OneShotRecv(b'{"type":"hello","protocol":4}\n')
+            )
+            await server._serve_stream(hello, NODE_A)
+            frame = send.frames()[0]
+            assert "blobs-in" not in frame["features"]
+            assert "blobs_node_id" not in frame
+            assert INBOX_PATH not in json.dumps(frame)
+        finally:
+            await service.stop()
+
+
+async def test_receive_inbound_blob_uses_configured_socket_and_inbox(
+    tmp_path, monkeypatch
+):
+    import blobsd
+
+    service = _blobs_in_service(tmp_path, _BlobsSidecarManager())
+    calls = []
+
+    async def fake_receive(socket_path, **kwargs):
+        calls.append((socket_path, kwargs))
+        return b"abc"
+
+    monkeypatch.setattr(blobsd, "receive", fake_receive)
+    data = await service.receive_inbound_blob(
+        ticket="SECRET-TICKET",
+        expected_node_id=NODE_A,
+        expected_size=3,
+        max_bytes=3,
+        timeout=4.5,
+        inbox=INBOX_PATH,
+    )
+    assert data == b"abc"
+    assert calls == [
+        (
+            service.blobsd_config.socket_path,
+            {
+                "ticket": "SECRET-TICKET",
+                "expected_node_id": NODE_A,
+                "expected_size": 3,
+                "max_bytes": 3,
+                "inbox": INBOX_PATH,
+                "timeout": 4.5,
+            },
+        )
+    ]
+
+    async def failing_receive(socket_path, **kwargs):
+        raise blobsd.BlobsdReceiveError("node_mismatch")
+
+    monkeypatch.setattr(blobsd, "receive", failing_receive)
+    with pytest.raises(blobsd.BlobsdReceiveError) as excinfo:
+        await service.receive_inbound_blob(
+            ticket="SECRET-TICKET",
+            expected_node_id=NODE_A,
+            expected_size=3,
+            max_bytes=3,
+            timeout=1.0,
+        )
+    assert excinfo.value.code == "node_mismatch"
+    assert "SECRET-TICKET" not in str(excinfo.value)

@@ -151,8 +151,8 @@ def test_tool_frame_rejects_an_oversized_payload():
 
 
 def test_alpn_and_hello_constants_are_stable():
-    assert transport.ALPN == b"iroh-channel/2"
-    assert transport.HELLO_PROTOCOL == 3
+    assert transport.ALPN == b"iroh-channel/3"
+    assert transport.HELLO_PROTOCOL == 4
     assert transport.HELLO_FEATURES == (
         "attachments",
         "generative-ui",
@@ -172,9 +172,9 @@ def test_alpn_and_hello_constants_are_stable():
 
 
 def test_parse_valid_hello():
-    assert transport.parse_hello(b'{"type":"hello","protocol":3}\n') == {
+    assert transport.parse_hello(b'{"type":"hello","protocol":4}\n') == {
         "type": "hello",
-        "protocol": 3,
+        "protocol": 4,
         "features": ["attachments", "generative-ui", "ui-control"],
     }
 
@@ -189,6 +189,7 @@ def test_parse_valid_hello():
         b'{"type":"hello"}\n',
         b'{"type":"hello","protocol":1}\n',
         b'{"type":"hello","protocol":2}\n',
+        b'{"type":"hello","protocol":3}\n',
         b'{"type":"hello","protocol":"2"}\n',
         b'{"type":"hello","protocol":true}\n',
         b"\xff\n",
@@ -226,6 +227,7 @@ def test_error_constants_are_stable():
     assert transport.ERR_RESPONSE_TOO_LARGE == "response_too_large"
     assert transport.ERR_INVALID_ATTACHMENT == "invalid_attachment"
     assert transport.ERR_ATTACHMENT_TOO_LARGE == "attachment_too_large"
+    assert transport.ERR_ATTACHMENT_TRANSFER_FAILED == "attachment_transfer_failed"
     assert transport.ERR_ATTACHMENT_REJECTED == "attachment_rejected"
     assert (
         transport.ERR_MODEL_CATALOG_UNAVAILABLE == "model_catalog_unavailable"
@@ -247,6 +249,7 @@ def test_error_constants_are_stable():
             "response_too_large",
             "invalid_attachment",
             "attachment_too_large",
+            "attachment_transfer_failed",
             "attachment_rejected",
             "model_catalog_unavailable",
             "session_delete_unavailable",
@@ -258,6 +261,7 @@ def test_attachment_errors_encode_as_distinct_stable_frames():
     values = [
         "invalid_attachment",
         "attachment_too_large",
+        "attachment_transfer_failed",
         "attachment_rejected",
         "invalid_prompt",
         "prompt_too_large",
@@ -270,6 +274,7 @@ def test_attachment_errors_encode_as_distinct_stable_frames():
     assert [transport.encode_frame(frame) for frame in frames] == [
         b'{"type":"error","message":"invalid_attachment"}\n',
         b'{"type":"error","message":"attachment_too_large"}\n',
+        b'{"type":"error","message":"attachment_transfer_failed"}\n',
         b'{"type":"error","message":"attachment_rejected"}\n',
         b'{"type":"error","message":"invalid_prompt"}\n',
         b'{"type":"error","message":"prompt_too_large"}\n',

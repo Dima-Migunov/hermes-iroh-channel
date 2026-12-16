@@ -70,7 +70,7 @@ def make_server(tmp_path) -> transport.ChannelServer:
 
 
 def hello_line(commands: bool = False) -> bytes:
-    payload = {"type": "hello", "protocol": 3}
+    payload = {"type": "hello", "protocol": 4}
     if commands:
         payload["commands"] = True
     return json.dumps(payload).encode() + b"\n"
@@ -320,7 +320,7 @@ async def test_catalog_is_present_only_when_requested(tmp_path):
     assert plain.frames() == [
         {
             "type": "hello",
-            "protocol": 3,
+            "protocol": 4,
             "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
@@ -332,7 +332,7 @@ async def test_catalog_is_present_only_when_requested(tmp_path):
     assert asked.frames() == [
         {
             "type": "hello",
-            "protocol": 3,
+            "protocol": 4,
             "features": ["attachments", "generative-ui", "ui-control"],
             "commands": [
                 {
@@ -363,7 +363,7 @@ async def test_catalog_provider_failure_keeps_the_hello(tmp_path):
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 3,
+            "protocol": 4,
             "features": ["attachments", "generative-ui", "ui-control"],
             "commands": [],
         }
@@ -375,6 +375,6 @@ def test_hello_commands_flag_must_be_true():
     assert transport.hello_requests_commands(hello_line(commands=True))
     assert not transport.hello_requests_commands(hello_line())
     assert not transport.hello_requests_commands(
-        b'{"type":"hello","protocol":3,"commands":"yes"}\n'
+        b'{"type":"hello","protocol":4,"commands":"yes"}\n'
     )
     assert not transport.hello_requests_commands(b"not json")

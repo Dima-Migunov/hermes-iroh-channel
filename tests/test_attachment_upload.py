@@ -182,7 +182,7 @@ async def test_assembly_rejects_an_unterminated_final_chunk():
 
 
 async def test_assembly_allows_control_frames_after_the_complete_set():
-    # Protocol 3: correlated ui_response frames may follow the complete
+    # Protocol 4: correlated ui_response frames may follow the complete
     # attachment set; trailing non-attachment data is not an attachment error.
     result = await assemble(
         (metadata("a", 1),),
@@ -190,3 +190,204 @@ async def test_assembly_allows_control_frames_after_the_complete_set():
     )
 
     assert len(result) == 1
+
+
+# ---------------------------------------------------------------------------
+# Blob-ticket attachments
+# ---------------------------------------------------------------------------
+
+
+def ticket_metadata(
+    attachment_id: str, size: int, ticket: str = "TICKET-OPAQUE"
+) -> transport.Attachment:
+    return transport.Attachment(
+        id=attachment_id,
+        name=f"{attachment_id}.bin",
+        mime="application/octet-stream",
+        size=size,
+        ticket=ticket,
+    )
+
+
+def prompt_with_attachment(metadata_obj: dict) -> bytes:
+    return json.dumps(
+        {
+            "type": "prompt",
+            "session_id": "default",
+            "text": "read",
+            "attachments": [metadata_obj],
+        },
+        separators=(",", ":"),
+    ).encode() + b"\n"
+
+
+def test_parse_prompt_accepts_blob_ticket_metadata():
+    raw = prompt_with_attachment(
+        {
+            "id": "b1",
+            "name": "b.bin",
+            "mime": "application/octet-stream",
+            "size": 3,
+            "ticket": "TICKET-OPAQUE",
+        }
+    )
+    prompt = transport.parse_prompt(raw)
+    assert prompt.attachments[0].ticket == "TICKET-OPAQUE"
+
+
+@pytest.mark.parametrize(
+    "ticket",
+    [None, "", 1, True, "has space", "bad\n", "caf\u00e9", "x" * (transport.MAX_ATTACHMENT_TICKET_BYTES + 1)],
+)
+def test_parse_prompt_rejects_malformed_blob_ticket(ticket):
+    raw = prompt_with_attachment(
+        {
+            "id": "b1",
+            "name": "b.bin",
+            "mime": "application/octet-stream",
+            "size": 3,
+            "ticket": ticket,
+        }
+    )
+    with pytest.raises(transport.PromptError) as excinfo:
+        transport.parse_prompt(raw)
+    assert excinfo.value.code == "invalid_attachment"
+
+
+async def test_mixed_inline_and_blob_attachments_preserve_declaration_order():
+    attachments = (
+        metadata("inline", 2),
+        ticket_metadata("blob", 3, "SECRET-TICKET"),
+    )
+    fetched = []
+
+    async def fetch(attachment, timeout):
+        fetched.append((attachment.id, attachment.ticket, timeout))
+        return b"xyz"
+
+    reader = transport.LineReader(FakeRecv([chunk("inline", encoded(b"ab"))]))
+    result = await transport.assemble_attachments(
+        reader,
+        attachments,
+        asyncio.get_running_loop().time() + 1,
+        fetch_blob=fetch,
+    )
+
+    assert [(item.metadata.id, item.data) for item in result] == [
+        ("inline", b"ab"),
+        ("blob", b"xyz"),
+    ]
+    assert all(item.metadata.ticket is None for item in result)
+    assert [entry[0] for entry in fetched] == ["blob"]
+    assert fetched[0][1] == "SECRET-TICKET"
+    assert fetched[0][2] > 0
+
+
+async def test_blob_only_assembly_does_not_read_inline_chunks():
+    recv = FakeRecv([])
+
+    async def fetch(attachment, timeout):
+        return b"abc"
+
+    result = await transport.assemble_attachments(
+        transport.LineReader(recv),
+        (ticket_metadata("blob", 3),),
+        asyncio.get_running_loop().time() + 1,
+        fetch_blob=fetch,
+    )
+
+    assert [(item.metadata.id, item.data) for item in result] == [("blob", b"abc")]
+    assert recv.reads == 0
+
+
+async def test_inline_chunk_for_blob_id_is_rejected():
+    called = False
+
+    async def fetch(attachment, timeout):
+        nonlocal called
+        called = True
+        return b"abc"
+
+    reader = transport.LineReader(
+        FakeRecv([chunk("blob", encoded(b"abc"))])
+    )
+    with pytest.raises(transport.PromptError) as excinfo:
+        await transport.assemble_attachments(
+            reader,
+            (metadata("inline", 1), ticket_metadata("blob", 3)),
+            asyncio.get_running_loop().time() + 1,
+            fetch_blob=fetch,
+        )
+    assert excinfo.value.code == "invalid_attachment"
+    assert called is False
+
+
+async def test_blob_fetch_error_mapping_and_size_validation():
+    class CodedError(Exception):
+        def __init__(self, code):
+            super().__init__(code)
+            self.code = code
+
+    async def run(error=None, data=b"abc"):
+        async def fetch(attachment, timeout):
+            if error is not None:
+                raise error
+            return data
+
+        return await transport.assemble_attachments(
+            transport.LineReader(FakeRecv([])),
+            (ticket_metadata("blob", 3),),
+            asyncio.get_running_loop().time() + 1,
+            fetch_blob=fetch,
+        )
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        await run(error=CodedError("node_mismatch"))
+    assert excinfo.value.code == "invalid_attachment"
+    with pytest.raises(transport.PromptError) as excinfo:
+        await run(error=CodedError("hash_mismatch"))
+    assert excinfo.value.code == "invalid_attachment"
+    with pytest.raises(transport.PromptError) as excinfo:
+        await run(error=CodedError("size_mismatch"))
+    assert excinfo.value.code == "invalid_attachment"
+    with pytest.raises(transport.PromptError) as excinfo:
+        await run(error=RuntimeError("sidecar unreachable"))
+    assert excinfo.value.code == "attachment_transfer_failed"
+    with pytest.raises(transport.PromptError) as excinfo:
+        await run(error=CodedError("timeout"))
+    assert excinfo.value.code == "timeout"
+    with pytest.raises(transport.PromptError) as excinfo:
+        await run(data=b"wrong")
+    assert excinfo.value.code == "invalid_attachment"
+
+
+async def test_blob_fetch_deadline_expiry_maps_to_timeout():
+    called = False
+
+    async def fetch(attachment, timeout):
+        nonlocal called
+        called = True
+        return b"abc"
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        await transport.assemble_attachments(
+            transport.LineReader(FakeRecv([])),
+            (ticket_metadata("blob", 3),),
+            asyncio.get_running_loop().time() - 1,
+            fetch_blob=fetch,
+        )
+    assert excinfo.value.code == "timeout"
+    assert called is False
+
+    async def slow_fetch(attachment, timeout):
+        await asyncio.sleep(1)
+        return b"abc"
+
+    with pytest.raises(transport.PromptError) as excinfo:
+        await transport.assemble_attachments(
+            transport.LineReader(FakeRecv([])),
+            (ticket_metadata("blob", 3),),
+            asyncio.get_running_loop().time() + 0.02,
+            fetch_blob=slow_fetch,
+        )
+    assert excinfo.value.code == "timeout"

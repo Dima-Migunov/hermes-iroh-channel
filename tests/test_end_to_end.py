@@ -545,7 +545,7 @@ async def test_model_catalog_request_end_to_end(tmp_path):
         await server.start()
         addr = addr_of(server)
         hello_client = await Client.dial(client_endpoint, addr)
-        await hello_client.send.write_all(b'{"type":"hello","protocol":3}\n')
+        await hello_client.send.write_all(b'{"type":"hello","protocol":4}\n')
         await hello_client.send.finish()
         hello = await hello_client.frame()
         assert "models" in hello["features"]

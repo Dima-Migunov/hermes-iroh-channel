@@ -116,15 +116,15 @@ def test_release_workflow_builds_assets_after_creating_the_tag():
     assert "tag: ${{ needs.release.outputs.tag }}" in workflow
 
 
-def test_release_guidance_requires_a_paired_protocol3_release():
+def test_release_guidance_requires_a_paired_protocol4_release():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
     assert "### Paired UI release notes" in readme
     guidance = readme.split("### Paired UI release notes", 1)[1].split("\n## ", 1)[0]
     prose = " ".join(guidance.lower().split())
-    assert "protocol 3 is a breaking pair" in prose
+    assert "protocol 4 is a breaking pair" in prose
     assert "matching app and plugin versions" in prose
-    assert "iroh-channel/2" in prose
+    assert "iroh-channel/3" in prose
     assert "rejects unpaired peers" in prose
     assert "downgrading both sides" in prose
     assert "no mixed-version mode" in prose

@@ -34,7 +34,7 @@ def test_transport_import_does_not_depend_on_hermes(monkeypatch):
 
     spec.loader.exec_module(module)
 
-    assert module.ALPN == b"iroh-channel/2"
+    assert module.ALPN == b"iroh-channel/3"
 
 
 def test_gateway_adapter_refuses_a_shadowing_transport(

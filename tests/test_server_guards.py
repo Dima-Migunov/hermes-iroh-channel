@@ -69,6 +69,18 @@ class FakeBi:
         return self._send.frames()
 
 
+class StoppableSend(FakeSend):
+    def __init__(self) -> None:
+        super().__init__()
+        self._stopped = asyncio.Event()
+
+    async def stopped(self) -> None:
+        await self._stopped.wait()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+
 def prompt_bytes(text: str = "hi", session_id: str = "default") -> bytes:
     return json.dumps(
         {"type": "prompt", "session_id": session_id, "text": text}
@@ -168,14 +180,14 @@ async def test_hello_finishes_without_creating_or_invoking_a_session(tmp_path):
         await session.finish()
 
     server.set_prompt_handler(handler)
-    bi = FakeBi(b'{"type":"hello","protocol":3}\n')
+    bi = FakeBi(b'{"type":"hello","protocol":4}\n')
 
     await server._serve_stream(bi, NODE_A)
 
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 3,
+            "protocol": 4,
             "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
@@ -207,7 +219,7 @@ async def test_hello_finishes_write_side_after_reply_without_agent_turn(tmp_path
             await super().finish()
 
     server.set_prompt_handler(handler)
-    bi = FakeBi(b'{"type":"hello","protocol":3}\n')
+    bi = FakeBi(b'{"type":"hello","protocol":4}\n')
     bi._send = RecordingSend()
 
     await server._serve_stream(bi, NODE_A)
@@ -228,7 +240,7 @@ async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
 
     server.set_prompt_handler(handler)
     bi = FakeBi(
-        b'{"type":"hello","protocol":3}\n'
+        b'{"type":"hello","protocol":4}\n'
         b'{"type":"prompt","text":"must not run"}\n'
     )
 
@@ -237,7 +249,7 @@ async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 3,
+            "protocol": 4,
             "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
@@ -248,7 +260,7 @@ async def test_hello_stream_does_not_consume_a_following_prompt(tmp_path):
 
 async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
     server = make_server(tmp_path)
-    prefix = b'{"type":"hello","protocol":3}'
+    prefix = b'{"type":"hello","protocol":4}'
     raw = prefix + b" " * (transport.MAX_PROMPT_BYTES - len(prefix)) + b"\n"
     bi = FakeBi(raw)
 
@@ -257,7 +269,7 @@ async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
     assert bi.frames() == [
         {
             "type": "hello",
-            "protocol": 3,
+            "protocol": 4,
             "features": ["attachments", "generative-ui", "ui-control"],
         }
     ]
@@ -266,7 +278,7 @@ async def test_hello_accepts_a_line_exactly_at_the_size_limit(tmp_path):
 
 async def test_hello_rejects_an_oversized_line(tmp_path):
     server = make_server(tmp_path)
-    prefix = b'{"type":"hello","protocol":3}'
+    prefix = b'{"type":"hello","protocol":4}'
     raw = prefix + b" " * (transport.MAX_PROMPT_BYTES - len(prefix) + 1) + b"\n"
     bi = FakeBi(raw)
 
@@ -355,7 +367,7 @@ async def test_extra_attachment_after_completion_is_ignored_control_frame(tmp_pa
         json.dumps(
             {
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["ui-control"],
             }
         ).encode()
@@ -872,6 +884,215 @@ async def test_rejection_burst_is_throttled_but_counted(tmp_path, caplog):
 
 
 # --------------------------------------------------------------------------- #
+# Client stop cancellation hook and slot retention
+# --------------------------------------------------------------------------- #
+
+
+async def test_client_stop_runs_async_hook_after_suppressing_writes(tmp_path):
+    server = make_server(tmp_path)
+    started = asyncio.Event()
+    hook_entered = asyncio.Event()
+    release_hook = asyncio.Event()
+    ended = []
+    seen: list[transport.StreamSession] = []
+
+    async def handler(session, text):
+        seen.append(session)
+        started.set()
+        await asyncio.Event().wait()
+
+    async def on_client_stop(session):
+        seen.append(session)
+        hook_entered.set()
+        await release_hook.wait()
+
+    server.set_prompt_handler(handler)
+    server.on_client_stop = on_client_stop
+    server.on_session_end = ended.append
+    bi = FakeBi(prompt_bytes("first"))
+    send = StoppableSend()
+    bi._send = send
+    task = asyncio.create_task(server._serve_stream(bi, NODE_A))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    chat_id = transport.make_chat_id(NODE_A, "default")
+    session = server.session_for(chat_id)
+    assert session is not None
+
+    send.stop()
+    await asyncio.wait_for(hook_entered.wait(), timeout=2)
+    try:
+        assert server.session_for(chat_id) is session
+        assert session is seen[0]
+        assert session.cancelled is True
+        assert session.terminal is False
+        assert send.frames() == [{"type": "start", "session_id": "default"}]
+        await session.append("late output")
+        assert send.frames() == [{"type": "start", "session_id": "default"}]
+        assert not task.done()
+    finally:
+        release_hook.set()
+
+    await asyncio.wait_for(task, timeout=2)
+    assert server._sessions == {}
+    assert ended == [session]
+    assert send.frames() == [{"type": "start", "session_id": "default"}]
+    assert send.closed is True
+
+
+async def test_client_stop_hook_timeout_releases_slot(tmp_path, caplog):
+    server = make_server(tmp_path, client_stop_timeout=0.05)
+    started = asyncio.Event()
+    hook_entered = asyncio.Event()
+
+    async def handler(session, text):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def on_client_stop(session):
+        hook_entered.set()
+        await asyncio.Event().wait()
+
+    server.set_prompt_handler(handler)
+    server.on_client_stop = on_client_stop
+    bi = FakeBi(prompt_bytes("first"))
+    send = StoppableSend()
+    bi._send = send
+    task = asyncio.create_task(server._serve_stream(bi, NODE_A))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    with caplog.at_level("INFO", logger="transport"):
+        send.stop()
+        await asyncio.wait_for(hook_entered.wait(), timeout=2)
+        await asyncio.wait_for(task, timeout=1)
+
+    assert server._sessions == {}
+    assert send.frames() == [{"type": "start", "session_id": "default"}]
+    assert send.closed is True
+    assert any(
+        "client stop hook reason=timeout" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_client_stop_hook_exception_is_isolated(tmp_path, caplog):
+    server = make_server(tmp_path)
+    started = asyncio.Event()
+
+    async def handler(session, text):
+        if text == "first":
+            started.set()
+            await asyncio.Event().wait()
+        await session.append("recovered")
+        await session.finish()
+
+    async def on_client_stop(session):
+        raise RuntimeError("secret-prompt-content")
+
+    server.set_prompt_handler(handler)
+    server.on_client_stop = on_client_stop
+    first = FakeBi(prompt_bytes("first"))
+    send = StoppableSend()
+    first._send = send
+    task = asyncio.create_task(server._serve_stream(first, NODE_A))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    with caplog.at_level("INFO", logger="transport"):
+        send.stop()
+        await asyncio.wait_for(task, timeout=2)
+
+    assert server._sessions == {}
+    assert send.frames() == [{"type": "start", "session_id": "default"}]
+    assert any(
+        "client stop hook reason=RuntimeError" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "secret-prompt-content" not in caplog.text
+
+    retry = FakeBi(prompt_bytes("second"))
+    await asyncio.wait_for(server._serve_stream(retry, NODE_A), timeout=2)
+    assert [frame["type"] for frame in retry.frames()] == [
+        "start",
+        "delta",
+        "done",
+    ]
+
+
+async def test_client_stop_holds_slot_until_hook_settles(tmp_path):
+    server = make_server(tmp_path, client_stop_timeout=5.0)
+    started = asyncio.Event()
+    hook_entered = asyncio.Event()
+    release_hook = asyncio.Event()
+    calls: list[str] = []
+
+    async def handler(session, text):
+        calls.append(text)
+        if text == "first":
+            started.set()
+            await asyncio.Event().wait()
+        elif text == "other":
+            await session.append("other ok")
+            await session.finish()
+        else:
+            await session.append("recovered")
+            await session.finish()
+
+    async def on_client_stop(session):
+        hook_entered.set()
+        await release_hook.wait()
+
+    server.set_prompt_handler(handler)
+    server.on_client_stop = on_client_stop
+    first = FakeBi(prompt_bytes("first", "same"))
+    send = StoppableSend()
+    first._send = send
+    first_task = asyncio.create_task(server._serve_stream(first, NODE_A))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    send.stop()
+    await asyncio.wait_for(hook_entered.wait(), timeout=2)
+    try:
+        racing = FakeBi(prompt_bytes("second", "same"))
+        await asyncio.wait_for(
+            server._serve_stream(racing, NODE_A), timeout=2
+        )
+        assert racing.frames() == [
+            {"type": "error", "message": transport.ERR_SESSION_BUSY}
+        ]
+        assert racing._send.closed is True
+
+        other = FakeBi(prompt_bytes("other", "other"))
+        await asyncio.wait_for(
+            server._serve_stream(other, NODE_A), timeout=2
+        )
+        assert [frame["type"] for frame in other.frames()] == [
+            "start",
+            "delta",
+            "done",
+        ]
+        assert other.frames()[1] == {"type": "delta", "content": "other ok"}
+
+        assert not first_task.done()
+        assert server.session_for(
+            transport.make_chat_id(NODE_A, "same")
+        ) is not None
+    finally:
+        release_hook.set()
+
+    await asyncio.wait_for(first_task, timeout=2)
+    assert server._sessions == {}
+
+    retry = FakeBi(prompt_bytes("third", "same"))
+    await asyncio.wait_for(server._serve_stream(retry, NODE_A), timeout=2)
+    assert [frame["type"] for frame in retry.frames()] == [
+        "start",
+        "delta",
+        "done",
+    ]
+    assert retry.frames()[0]["session_id"] == "same"
+    assert calls == ["first", "other", "third"]
+
+
+# --------------------------------------------------------------------------- #
 # Per-node quotas
 # --------------------------------------------------------------------------- #
 
@@ -953,7 +1174,7 @@ async def test_hello_after_connection_close_does_not_reenable_blobs_out(tmp_path
     server._endpoint = object()
     hello = FakeBi(
         json.dumps(
-            {"type": "hello", "protocol": 3, "features": ["blobs-out"]}
+            {"type": "hello", "protocol": 4, "features": ["blobs-out"]}
         ).encode()
         + b"\n"
     )
@@ -995,7 +1216,7 @@ async def test_blobs_out_survives_another_connection_closing(tmp_path):
     try:
         hello = FakeBi(
             json.dumps(
-                {"type": "hello", "protocol": 3, "features": ["blobs-out"]}
+                {"type": "hello", "protocol": 4, "features": ["blobs-out"]}
             ).encode()
             + b"\n"
         )
@@ -1114,3 +1335,329 @@ async def test_pruning_another_node_keeps_a_live_window_limited(
     ]
     assert invoked == ["one", "two"]
     assert len(server._node_prompt_times[NODE_A]) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Inbound blob attachments (`blobs-in`)
+# --------------------------------------------------------------------------- #
+
+SIDECAR_NODE = "c" * 64
+INBOX = "/private/inbound-inbox"
+
+
+def hello_bytes(*features: str) -> bytes:
+    payload = {"type": "hello", "protocol": 4}
+    if features:
+        payload["features"] = list(features)
+    return json.dumps(payload).encode() + b"\n"
+
+
+def blob_prompt_bytes(
+    ticket: str = "SECRET-TICKET-VALUE",
+    attachment_id: str = "b1",
+    size: int = 3,
+    extra_attachments=None,
+) -> bytes:
+    attachments = [
+        {
+            "id": attachment_id,
+            "name": "b.bin",
+            "mime": "application/octet-stream",
+            "size": size,
+            "ticket": ticket,
+        }
+    ]
+    if extra_attachments:
+        attachments.extend(extra_attachments)
+    return json.dumps(
+        {
+            "type": "prompt",
+            "session_id": "default",
+            "text": "hi",
+            "attachments": attachments,
+        }
+    ).encode() + b"\n"
+
+
+def ready_blobs_in_probe():
+    return SIDECAR_NODE, INBOX
+
+
+async def test_hello_advertises_blobs_in_and_node_id_only_when_ready(tmp_path):
+    server = make_server(tmp_path)
+    server.blobs_in_probe = ready_blobs_in_probe
+    hello = FakeBi(hello_bytes())
+    await server._serve_stream(hello, NODE_A)
+    frame = hello.frames()[0]
+    assert "blobs-in" in frame["features"]
+    assert frame["blobs_node_id"] == SIDECAR_NODE
+    assert "inbox" not in frame
+
+    for probe in (
+        lambda: None,
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        lambda: ("bad", INBOX),
+    ):
+        other = make_server(tmp_path)
+        other.blobs_in_probe = probe
+        hello = FakeBi(hello_bytes())
+        await other._serve_stream(hello, NODE_A)
+        response = hello.frames()[0]
+        assert "blobs-in" not in response["features"]
+        assert "blobs_node_id" not in response
+
+
+async def test_blob_attachment_requires_negotiated_blobs_in(tmp_path):
+    server = make_server(tmp_path)
+    server.blobs_in_probe = ready_blobs_in_probe
+    called = False
+
+    async def fetch(**kwargs):
+        nonlocal called
+        called = True
+        return b"abc"
+
+    server.blobs_receive = fetch
+    invoked = []
+
+    async def handler(session, text, attachments):
+        invoked.append((text, attachments))
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    rejected = FakeBi(blob_prompt_bytes())
+    await server._serve_stream(rejected, NODE_A)
+    assert rejected.frames() == [
+        {"type": "error", "message": transport.ERR_INVALID_ATTACHMENT}
+    ]
+
+    # A hello without the client opt-in does not enable tickets either.
+    hello = FakeBi(hello_bytes())
+    await server._serve_stream(hello, NODE_A)
+    rejected = FakeBi(blob_prompt_bytes())
+    await server._serve_stream(rejected, NODE_A)
+    assert rejected.frames() == [
+        {"type": "error", "message": transport.ERR_INVALID_ATTACHMENT}
+    ]
+    assert called is False
+    assert invoked == []
+
+
+async def test_mixed_inline_and_blob_attachment_server_flow(tmp_path, caplog):
+    server = make_server(tmp_path)
+    server.blobs_in_probe = ready_blobs_in_probe
+    calls = []
+
+    async def fetch(**kwargs):
+        calls.append(kwargs)
+        return b"xyz"
+
+    server.blobs_receive = fetch
+    hello = FakeBi(hello_bytes("blobs-in"))
+    await server._serve_stream(hello, NODE_A)
+    assert "blobs-in" in hello.frames()[-1]["features"]
+    received = []
+
+    async def handler(session, text, attachments):
+        received.append((text, attachments))
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    prompt = blob_prompt_bytes(
+        size=3,
+        extra_attachments=[
+            {
+                "id": "a1",
+                "name": "a.txt",
+                "mime": "text/plain",
+                "size": 1,
+            }
+        ],
+    )
+    # Declared blob first, inline second; chunks may arrive before the fetch.
+    bi = FakeBi(prompt + attachment_chunk_bytes("a1", "YQ=="))
+    with caplog.at_level("DEBUG", logger="transport"):
+        await server._serve_stream(bi, NODE_A)
+
+    assert [frame["type"] for frame in bi.frames()] == ["start", "done"]
+    assert len(received) == 1
+    text, attachments = received[0]
+    assert text == "hi"
+    assert [(item.metadata.id, item.data) for item in attachments] == [
+        ("b1", b"xyz"),
+        ("a1", b"a"),
+    ]
+    assert all(item.metadata.ticket is None for item in attachments)
+    assert len(calls) == 1
+    kwargs = calls[0]
+    assert kwargs["ticket"] == "SECRET-TICKET-VALUE"
+    assert kwargs["expected_node_id"] == NODE_A
+    assert kwargs["expected_size"] == 3
+    assert kwargs["max_bytes"] == 3
+    assert kwargs["inbox"] == INBOX
+    assert kwargs["timeout"] > 0
+    raw_frames = b"".join(bi._send.chunks)
+    assert b"SECRET-TICKET-VALUE" not in raw_frames
+    assert "SECRET-TICKET-VALUE" not in repr(received)
+    assert "SECRET-TICKET-VALUE" not in caplog.text
+
+
+async def test_blob_attachment_fetch_error_mapping(tmp_path):
+    class CodedError(Exception):
+        def __init__(self, code):
+            super().__init__(code)
+            self.code = code
+
+    for error, expected in (
+        (CodedError("node_mismatch"), transport.ERR_INVALID_ATTACHMENT),
+        (CodedError("hash_mismatch"), transport.ERR_INVALID_ATTACHMENT),
+        (CodedError("size_mismatch"), transport.ERR_INVALID_ATTACHMENT),
+        (CodedError("invalid_ticket"), transport.ERR_INVALID_ATTACHMENT),
+        (RuntimeError("sidecar unreachable"), transport.ERR_ATTACHMENT_TRANSFER_FAILED),
+    ):
+        server = make_server(tmp_path)
+        server.blobs_in_probe = ready_blobs_in_probe
+        invoked = []
+
+        async def fetch(_error=error, **kwargs):
+            raise _error
+
+        async def handler(session, text, attachments):
+            invoked.append(text)
+            await session.finish()
+
+        server.blobs_receive = fetch
+        server.set_prompt_handler(handler)
+        await server._serve_stream(FakeBi(hello_bytes("blobs-in")), NODE_A)
+        bi = FakeBi(blob_prompt_bytes())
+        await server._serve_stream(bi, NODE_A)
+        assert bi.frames() == [{"type": "error", "message": expected}]
+        assert invoked == []
+        assert server._sessions == {}
+        assert server._upload_reservations == set()
+
+
+async def test_inline_chunk_for_blob_entry_is_rejected_by_server(tmp_path):
+    server = make_server(tmp_path)
+    server.blobs_in_probe = ready_blobs_in_probe
+    called = False
+
+    async def fetch(**kwargs):
+        nonlocal called
+        called = True
+        return b"abc"
+
+    server.blobs_receive = fetch
+    invoked = []
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    await server._serve_stream(FakeBi(hello_bytes("blobs-in")), NODE_A)
+    bi = FakeBi(
+        blob_prompt_bytes(size=3) + attachment_chunk_bytes("b1", "YWJj")
+    )
+    await server._serve_stream(bi, NODE_A)
+    assert bi.frames() == [
+        {"type": "error", "message": transport.ERR_INVALID_ATTACHMENT}
+    ]
+    assert called is False
+    assert invoked == []
+
+
+async def test_blob_attachment_deadline_and_cancellation_cleanup(
+    tmp_path, monkeypatch
+):
+    server = make_server(tmp_path)
+    server.blobs_in_probe = ready_blobs_in_probe
+    invoked = []
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await session.finish()
+
+    server.set_prompt_handler(handler)
+    await server._serve_stream(FakeBi(hello_bytes("blobs-in")), NODE_A)
+
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def slow_fetch(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    server.blobs_receive = slow_fetch
+    monkeypatch.setattr(transport, "ATTACHMENT_UPLOAD_TIMEOUT", 0.05)
+    expired = FakeBi(blob_prompt_bytes())
+    await server._serve_stream(expired, NODE_A)
+    assert expired.frames() == [{"type": "error", "message": transport.ERR_TIMEOUT}]
+    assert server._upload_reservations == set()
+    assert invoked == []
+
+    monkeypatch.setattr(transport, "ATTACHMENT_UPLOAD_TIMEOUT", 120.0)
+    started.clear()
+    cleaned.clear()
+    pending = FakeBi(blob_prompt_bytes())
+    task = asyncio.create_task(server._serve_stream(pending, NODE_A))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(cleaned.wait(), timeout=2)
+    assert server._upload_reservations == set()
+    assert server._sessions == {}
+    assert invoked == []
+    assert pending.frames() == []
+
+
+async def test_client_stop_during_blob_fetch_discards_without_handler(tmp_path):
+    class StoppableSend(FakeSend):
+        def __init__(self):
+            super().__init__()
+            self._stopped = asyncio.Event()
+
+        async def stopped(self):
+            await self._stopped.wait()
+
+        def stop(self):
+            self._stopped.set()
+
+    server = make_server(tmp_path)
+    server.blobs_in_probe = ready_blobs_in_probe
+    invoked = []
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def slow_fetch(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    async def handler(session, text, attachments):
+        invoked.append(text)
+        await session.finish()
+
+    server.blobs_receive = slow_fetch
+    server.set_prompt_handler(handler)
+    await server._serve_stream(FakeBi(hello_bytes("blobs-in")), NODE_A)
+
+    bi = FakeBi(blob_prompt_bytes())
+    send = StoppableSend()
+    bi._send = send
+    task = asyncio.create_task(server._serve_stream(bi, NODE_A))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    send.stop()
+    await asyncio.wait_for(task, timeout=2)
+    await asyncio.wait_for(cleaned.wait(), timeout=2)
+
+    assert invoked == []
+    assert server._sessions == {}
+    assert server._upload_reservations == set()
+    assert send.frames() == []

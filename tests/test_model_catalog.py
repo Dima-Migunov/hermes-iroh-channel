@@ -154,7 +154,7 @@ def test_models_request_rejects_invalid_session_ids(session_id):
     "raw",
     [
         b'{"type":"prompt","text":"hi"}\n',
-        b'{"type":"hello","protocol":3}\n',
+        b'{"type":"hello","protocol":4}\n',
         b"not json\n",
         b'["models"]\n',
     ],
@@ -318,9 +318,9 @@ def test_clean_catalog_bounds_current_values():
 
 
 def test_hello_advertises_models_only_when_available():
-    plain = transport.parse_hello(b'{"type":"hello","protocol":3}\n')
+    plain = transport.parse_hello(b'{"type":"hello","protocol":4}\n')
     with_models = transport.parse_hello(
-        b'{"type":"hello","protocol":3}\n', models=True
+        b'{"type":"hello","protocol":4}\n', models=True
     )
 
     assert "models" not in plain["features"]
@@ -335,12 +335,12 @@ def test_hello_advertises_models_only_when_available():
 async def test_server_hello_advertises_models_only_with_a_provider(tmp_path):
     server = make_server(tmp_path)
 
-    plain = FakeBi(b'{"type":"hello","protocol":3}\n')
+    plain = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(plain, NODE_A)
     assert "models" not in plain.frames()[0]["features"]
 
     server.model_catalog_provider = catalog_provider({"providers": []})
-    with_models = FakeBi(b'{"type":"hello","protocol":3}\n')
+    with_models = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(with_models, NODE_A)
     assert with_models.frames()[0]["features"] == [
         "attachments",
@@ -733,7 +733,7 @@ async def test_connect_wires_the_catalog_provider_and_hello_feature(
     assert await without.connect() is True
     server = service.server
     assert server.model_catalog_provider is None
-    plain = FakeBi(b'{"type":"hello","protocol":3}\n')
+    plain = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(plain, NODE_A)
     assert "models" not in plain.frames()[0]["features"]
 
@@ -747,7 +747,7 @@ async def test_connect_wires_the_catalog_provider_and_hello_feature(
     )
     assert await with_accessors.connect() is True
     assert server.model_catalog_provider is not None
-    featured = FakeBi(b'{"type":"hello","protocol":3}\n')
+    featured = FakeBi(b'{"type":"hello","protocol":4}\n')
     await server._serve_stream(featured, NODE_A)
     assert featured.frames()[0]["features"] == [
         "attachments",

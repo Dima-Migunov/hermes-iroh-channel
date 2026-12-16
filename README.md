@@ -429,7 +429,7 @@ a breaking change requires a new ALPN.
 
 | Property | Value |
 | --- | --- |
-| ALPN | `iroh-channel/2` |
+| ALPN | `iroh-channel/3` |
 | Transport | QUIC over Iroh, one endpoint per agent |
 | Streams | One bidirectional stream per hello probe or prompt/response exchange |
 | Framing | UTF-8 JSON Lines: one JSON object per line, one trailing `\n` per frame |
@@ -442,16 +442,16 @@ code if it does not match.
 A connection is closed before any stream is read when the remote node id is not
 in the effective allowlist.
 
-### Protocol-3 capability hello
+### Protocol-4 capability hello
 
-Protocol 3 uses a JSON capability probe. A client opens a
+Protocol 4 uses a JSON capability probe. A client opens a
 dedicated bidirectional stream, sends one hello line, and finishes its write side:
 
 ```json
-{"type":"hello","protocol":3}
+{"type":"hello","protocol":4}
 ```
 A capability-aware client adds its own `"features"` array, for example
-`["generative-ui","ui-control","blobs-out"]`. A feature is active for a node
+`["generative-ui","ui-control","blobs-out","blobs-in"]`. A feature is active for a node
 only when both the client hello and the server hello list it; unknown or
 malformed entries are ignored, and at most 64 client entries are read.
 Activation stays effective while at least one authenticated connection from
@@ -462,13 +462,13 @@ frames.
 An attachment-capable server replies with one line and finishes its response side:
 
 ```json
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"]}
 ```
 
 A client can also ask for the gateway's slash-command catalog:
 
 ```json
-{"type":"hello","protocol":3,"commands":true}
+{"type":"hello","protocol":4,"commands":true}
 ```
 
 The reply then carries a bounded `commands` array. Each entry has `name`,
@@ -476,7 +476,7 @@ The reply then carries a bounded `commands` array. Each entry has `name`,
 optional `args_hint`, `aliases`, and `subcommands`:
 
 ```json
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}
 ```
 
 The catalog lists gateway-available built-in commands and plugin commands,
@@ -488,15 +488,28 @@ When the gateway exposes its public model catalog accessors, the server lists an
 extra `models` feature:
 
 ```json
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","models"]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models"]}
 ```
 
 When the gateway exposes its session routing map and persistence deletion path,
 the server also lists `session-delete`:
 
 ```json
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","session-delete"]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","session-delete"]}
 ```
+
+When the `blobsd` sidecar is ready and reports the expected iroh-blobs ALPN,
+the server also lists `blobs-in` and the 64-character hexadecimal sidecar node id
+as `blobs_node_id` (both omitted when the sidecar is unavailable):
+
+```json
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in"],"blobs_node_id":"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"}
+```
+
+A client opts in to blob attachments by advertising `blobs-in` in its hello
+`features`; ticket attachments are accepted only from a node whose opt-in is
+active. Inline chunks remain valid on protocol 4 when `blobs-in` is absent or
+not negotiated.
 
 ### Model catalog
 
@@ -561,15 +574,17 @@ text-only clients need no hello.
 
 A malformed or unsupported hello receives
 `{"type":"error","message":"invalid_prompt"}`. Only that reply from a hello probe
-indicates a pre-protocol-3 server; `unauthorized`, `rate_limited`, `timeout`, and
+indicates a pre-protocol-4 server; `unauthorized`, `rate_limited`, `timeout`, and
 transport failures must not be treated as capability absence.
 
 When outbound file delivery is configured (`files_dir`) and the `blobsd`
 sidecar is ready, the server lists an extra `blobs-out` feature in `features`.
-A protocol-3 client that predates this feature treats the unknown feature as
+A protocol-4 client that predates this feature treats the unknown feature as
 absent. `file_ref` frames are sent only when the client also advertises
 `blobs-out` in its own hello `features` list (unknown client features are
-ignored); see *Outbound file delivery*.
+ignored); see *Outbound file delivery*. The same readiness probe advertises
+`blobs-in` plus `blobs_node_id` for inbound blob attachments; the node id pins
+the client's temporary blob provider to the sidecar identity.
 
 ### Frame types
 
@@ -578,15 +593,15 @@ for forward compatibility.
 
 | Type | Direction | Fields |
 | --- | --- | --- |
-| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`; optional `commands`: `true` requests the bounded command catalog |
-| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `3`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available, plus `models` when the model catalog is available, plus `session-delete` when the gateway session-deletion path is available; plus a bounded `commands` array when the request asked for it |
-| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `3`, optional `features`: client capability strings (unknown ignored; active only when the server also lists them; `generative-ui` gates ordinary `tool` frames, `ui-control` gates UI `tool`/`tool_wait`/`tool_result` frames and `ui_response` reading, `blobs-out` opts in to `file_ref`) |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `4`; optional `commands`: `true` requests the bounded command catalog |
+| `hello` | server → client | `type`: `"hello"`, `protocol`: integer `4`, `features`: `["attachments","generative-ui","ui-control"]`, plus `blobs-out` when outbound file delivery is available, plus `blobs-in` and `blobs_node_id` when the inbound sidecar is ready, plus `models` when the model catalog is available, plus `session-delete` when the gateway session-deletion path is available; plus a bounded `commands` array when the request asked for it |
+| `hello` | client → server | `type`: `"hello"`, `protocol`: integer `4`, optional `features`: client capability strings (unknown ignored; active only when the server also lists them; `generative-ui` gates ordinary `tool` frames, `ui-control` gates UI `tool`/`tool_wait`/`tool_result` frames and `ui_response` reading, `blobs-out` opts in to `file_ref`, `blobs-in` opts in to blob-ticket attachments) |
 | `models` | client → server | `type`: `"models"`, `session_id`: optional string (same rules as a prompt) |
 | `models` | server → client | `type`: `"models"`, `providers`: array of provider rows, `current_model`: string, `current_provider`: string; one line capped at 1 MiB |
 | `delete_session` | client → server | `type`: `"delete_session"`, `session_id`: required string (same rules as a prompt) |
 | `delete_session` | server → client | `type`: `"delete_session"`, `session_id`: the requested id, `deleted`: boolean; one line |
-| `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array |
-| `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string |
+| `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array (an entry may carry `ticket` for a blob transfer) |
+| `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string; only for entries without a `ticket` |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
 | `tool` | server → client | `type`: `"tool"`, `id`: tool-call id when available, `name`: tool name, `arguments`: JSON object, `truncated`: optional `true` |
 | `delta` | server → client | `type`: `"delta"`, `content`: string chunk of response text |
@@ -644,7 +659,7 @@ The server waits 30 seconds for the prompt line, then fails the stream with
 
 ### Attachment prompts
 
-After a protocol-3 hello succeeds, open a new stream and send a prompt whose
+After a protocol-4 hello succeeds, open a new stream and send a prompt whose
 metadata declares each file. For example, this declares a six-byte UTF-8 text
 file whose contents are `hello!`:
 
@@ -668,12 +683,14 @@ Each metadata field is required:
 | `name` | Display-only basename of 1–255 characters; no `/`, `\`, control characters, or the values `.` and `..`; safe Unicode names are preserved |
 | `mime` | String of 1–255 characters with no control characters |
 | `size` | Positive integer in bytes, not a boolean, at most 10 MiB per file; declared total at most 25 MiB |
+| `ticket` | Optional non-empty printable ASCII string of at most 4096 bytes declaring an iroh-blobs blob transfer (Raw format); absent declares an inline chunk upload |
 
-Malformed metadata receives `invalid_attachment`. More than 10 files, a declared
+Malformed metadata (including an empty, non-string, non-printable, or oversized
+`ticket`) receives `invalid_attachment`. More than 10 files, a declared
 per-file size above 10 MiB, or a declared total above 25 MiB receives
 `attachment_too_large`. Names are display metadata, never filesystem paths.
 
-Chunk rules:
+Inline chunk rules (entries without a `ticket`):
 
 - Split raw file bytes into chunks of at most **36 KiB**. Encode each chunk
   independently as canonical RFC 4648 standard base64: the standard alphabet,
@@ -691,17 +708,43 @@ Chunk rules:
   when a response can still be written. No partial upload reaches the agent.
   Once every declared file has reached its exact size, extra `attachment` frames
   are ignored control frames and do not change the prompt.
-- Upload completion has a **120-second total deadline from receipt of the prompt
-  line** and a **30-second idle deadline between chunks**. Either deadline yields
-  `timeout` and discards partial bytes.
 
-The `(node id, session_id)` slot is reserved before chunk reading, so a concurrent
-prompt for that pair receives `session_busy`. The server validates the complete
-set before creating session state, emitting `start`, or invoking the handler.
-Hermes stages files sequentially with their declared display names and MIME
-values. PNG, JPEG, GIF, and WebP are offered as image media; other files remain
-document media. A media refusal or cache failure after `start` produces
-`attachment_rejected`, no partial media event, and no `done`.
+Blob-ticket rules (entries with a `ticket`):
+
+- A ticket is accepted only for a node with an active `blobs-in` opt-in
+  negotiated at hello; otherwise the prompt receives `invalid_attachment`.
+- Blob entries MUST NOT send inline `attachment` lines. An `attachment` frame
+  for a blob id receives `invalid_attachment` and invokes no agent.
+- A prompt may mix inline and blob entries. The server reads inline chunks only
+  for inline ids, then fetches blob tickets in declaration order through the
+  `blobsd` sidecar, and stages the complete ordered set after every entry
+  validates.
+- The server verifies the ticket's node id equals the authenticated prompt node
+  before the sidecar dials, the declared size matches the fetched blob, and the
+  content hash matches the ticket. A malformed ticket, foreign-node ticket,
+  hash/size mismatch, or inline chunk for a blob id receives
+  `invalid_attachment`.
+- When the sidecar or provider fetch cannot complete, the server answers
+  `attachment_transfer_failed` and submits no partial media event. Ticket
+  values never appear in logs, errors, or stored tool/session state; scratch
+  files live in a private sidecar inbox outside the served root and are deleted
+  after reading or on failure/cancellation.
+
+Deadlines and atomicity:
+
+- Upload completion has a **120-second total deadline from receipt of the prompt
+  line**, covering inline chunk reading and every blob fetch, and a **30-second
+  idle deadline between inline chunks**. Deadline exhaustion aborts pending blob
+  fetches, discards scratch bytes, and yields `timeout`.
+- The `(node id, session_id)` slot is reserved before chunk reading, so a
+  concurrent prompt for that pair receives `session_busy`. The server validates
+  the complete set before creating session state, emitting `start`, or invoking
+  the handler. Cancellation or client EOF before completion discards partial
+  data and removes scratch files.
+- Hermes stages files sequentially with their declared display names and MIME
+  values. PNG, JPEG, GIF, and WebP are offered as image media; other files remain
+  document media. A media refusal or cache failure after `start` produces
+  `attachment_rejected`, no partial media event, and no `done`.
 
 Attachments belong to the current user turn only. Replies still use the ordinary
 streamed plain-text `delta` frames; the server does not send files or images back
@@ -941,6 +984,7 @@ without repair.
 | Attachments per prompt | 10 |
 | Attachment size | 10 MiB per file |
 | Declared attachment total | 25 MiB |
+| Attachment ticket | 4096 bytes |
 | Client raw attachment chunk | 36 KiB |
 | Prompt read timeout | 30 s |
 | Attachment upload total deadline | 120 s from prompt receipt |
@@ -986,12 +1030,13 @@ Different session ids, or different node ids, run concurrently.
 | Value | Meaning |
 | --- | --- |
 | `invalid_prompt` | Malformed JSON or object, an unsupported hello, a text-only prompt with empty or non-string `text`, a non-string `session_id`, or a `session_id` outside the accepted grammar |
-| `invalid_attachment` | Malformed attachment metadata or chunks, non-canonical base64, unknown or duplicate-complete ids before the set completes, missing files, size mismatch, a non-`attachment` frame before completion, or EOF before completion. Extra `attachment` frames after completion are ignored, not errors |
+| `invalid_attachment` | Malformed attachment metadata or chunks, malformed or foreign-node ticket, an inline chunk for a blob-ticket entry, non-canonical base64, unknown or duplicate-complete ids before the set completes, missing files, hash/size mismatch, a non-`attachment` frame before completion, or EOF before completion. Extra `attachment` frames after completion are ignored, not errors |
 | `attachment_too_large` | More than 10 attachments, a declared file above 10 MiB, or a declared total above 25 MiB |
+| `attachment_transfer_failed` | A declared blob ticket could not be fetched: the sidecar/provider was unreachable, the transfer failed, or the sidecar rejected it for a non-validation reason; no partial media event is submitted |
 | `attachment_rejected` | Transport validation succeeded, but Hermes refused to stage the media or media caching failed; no partial media event or `done` is sent |
 | `prompt_too_large` | A hello, prompt, `delete_session`, or attachment line exceeded 64 KiB |
-| `session_busy` | Another prompt or attachment upload is already in flight for this node id and session id |
-| `timeout` | The prompt did not arrive within 30 s, an attachment upload exceeded its total or idle deadline, or the turn produced no terminal frame within the turn timeout |
+| `session_busy` | Another prompt, attachment upload, or blob fetch is already in flight for this node id and session id |
+| `timeout` | The prompt did not arrive within 30 s, an attachment upload or blob fetch exceeded its total or idle deadline, or the turn produced no terminal frame within the turn timeout |
 | `unauthorized` | The node's allowlist entry was removed before the stream started; no prompt is read and no Hermes event is created |
 | `internal_error` | Unclassified failure; no internal detail is sent |
 | `too_many_streams` | The per-connection, total, or per-node concurrent-stream limit was reached |
@@ -1002,52 +1047,65 @@ Different session ids, or different node ids, run concurrently.
 
 ### Client/server compatibility
 
-ALPN `iroh-channel/2` and hello protocol `3` are a breaking pair. The server
-rejects every connection negotiated on another ALPN, so protocol-1 and
-protocol-2 clients cannot exchange application data with it. Client and plugin
-must be released and deployed together; there is no mixed-version mode. The
-matching app is `hermes-iroh-app` 0.17.0; see [Paired UI release notes](#paired-ui-release-notes).
+ALPN `iroh-channel/3` and hello protocol `4` are a breaking pair. The server
+rejects every connection negotiated on another ALPN, including
+`iroh-channel/2`, so older clients cannot exchange application data with it.
+Client and plugin must be released and deployed together; there is no
+mixed-version mode. The matching app is `hermes-iroh-app` 0.25.0; see
+[Paired UI release notes](#paired-ui-release-notes).
 
 | Client | Server | Behavior |
 | --- | --- | --- |
-| Protocol 3 | Protocol 3 | Hello advertises `attachments`, `generative-ui`, and `ui-control`; text, attachments, and same-turn UI calls work |
-| Protocol 3 | Older | The ALPN handshake fails; the client must show a paired-release notice |
-| Older | Protocol 3 | The ALPN handshake fails; the server invokes no prompt handler |
+| Protocol 4 | Protocol 4 | Hello advertises `attachments`, `generative-ui`, and `ui-control`; text, attachments, same-turn UI calls, and sidecar blob attachments (`blobs-in`) work when available |
+| Protocol 4 | Older | The ALPN handshake fails; the client must show a paired-release notice |
+| Older | Protocol 4 | The ALPN handshake fails; the server invokes no prompt handler |
 | Older | Older | Behavior follows that older pair's own contract |
 
-A protocol-3 client must not interpret `unauthorized`, `rate_limited`,
+A protocol-4 client must not interpret `unauthorized`, `rate_limited`,
 `timeout`, or a transport failure as a version mismatch. See
 [Rollout and rollback](#rollout-and-rollback).
 
-The `models`, `session-delete`, and `commands` hello capabilities are additive:
-a client requests each only when the server advertises it, and a server that
-predates one simply never advertises it.
+The `blobs-in`, `models`, `session-delete`, and `commands` hello capabilities
+are additive within protocol 4: a client requests each only when the server
+advertises it, and a server that predates one simply never advertises it. Inline
+attachment chunks remain the fallback when `blobs-in` is absent.
 
 ### Rollout and rollback
 
-1. Release the protocol-3 plugin and the matching app build as a versioned pair.
+1. Release the protocol-4 plugin and the matching app build as a versioned pair.
 2. Deploy the server plugin and app together; the ALPN change rejects any
    unpaired peer before a prompt is read.
-3. Confirm the protocol-3 hello advertises `attachments`, `generative-ui`, and
-   `ui-control` before enabling UI tools for users.
+3. Confirm the protocol-4 hello advertises `attachments`, `generative-ui`, and
+   `ui-control`, plus `blobs-in` and `blobs_node_id` when the blobs sidecar is
+   ready, before enabling UI tools for users.
 4. `session-delete` is additive: deploy the plugin first so its hello advertises
    the feature, then the app, which requests deletion only when it is present.
    Rolling the plugin back makes the feature disappear and the app keeps
    local-only deletion.
 
 Rollback means downgrading both sides to the previous paired release. There is
-no protocol-3 mixed-version compatibility and no data migration: new history
+no protocol-4 mixed-version compatibility and no data migration: new history
 fields are client-side and additive, and the plugin stores no new persistent UI
-state. Already-cached media remains governed by Hermes cache retention.
+state. Inbound blob scratch bytes are transient and cleaned on startup or use.
+Already-cached media remains governed by Hermes cache retention.
 
 ### Close behavior
 
 - The server finishes its send side after `done` or `error`.
-- If the client closes the stream before the terminal frame, the server notices
-  that the peer stopped reading, stops forwarding, releases the session slot
-  immediately, and keeps serving other clients. The Hermes turn may continue,
-  but its output is discarded. A prompt on the same session id sent right after
-  a stop is accepted instead of answering `session_busy`.
+- If the client closes the stream before the terminal frame (Stop), the server
+  notices that the peer stopped reading, stops forwarding, and asks the plugin
+  to cancel the active Hermes turn for that node and session. Generation stops
+  through Hermes' adapter cancellation seams; no terminal frame is written and
+  the stopped turn's late output is discarded.
+- The session slot stays reserved while server-side cancellation settles, for
+  up to 5 seconds. A prompt sent for the same session during that window
+  receives `session_busy`; a later attempt after the slot is released is
+  accepted. Unrelated sessions continue normally.
+- Cancellation is bounded: if the running Hermes version has no supported
+  cancellation seam, or cancellation does not confirm within the bound, the
+  server releases the slot after the wait so the session can continue, while
+  residual output from the stopped turn stays suppressed. Older clients may
+  therefore see `session_busy` right after Stop and need to retry.
 - Closing one stream never affects another stream or connection.
 
 ### Client walkthrough
@@ -1064,12 +1122,12 @@ async def main(ticket: str) -> None:
     client = await iroh.Endpoint.bind(
         iroh.EndpointOptions(
             preset=iroh.preset_n0(),
-            alpns=[b"iroh-channel/2"],
+            alpns=[b"iroh-channel/3"],
         )
     )
     addr = iroh.EndpointTicket.from_string(ticket).endpoint_addr()
 
-    conn = await client.connect(addr, b"iroh-channel/2")
+    conn = await client.connect(addr, b"iroh-channel/3")
     bi = await conn.open_bi()
     send, recv = bi.send(), bi.recv()
 
@@ -1140,7 +1198,7 @@ Returns one labeled line per fact. A running endpoint:
 node id: 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
 ticket: endpointabc123...
 endpoint: running
-alpn: iroh-channel/2
+alpn: iroh-channel/3
 relay: default
 allowlist entries: 2
 files: ready (managed, version 0.1.0, alpn /iroh-bytes/4)
@@ -1225,6 +1283,12 @@ owner-only under the plugin state directory, starts it, pins its node id in
 `blobsd.trust`, and restarts it if it crashes. A healthy external sidecar is
 used untouched. Windows servers fail closed.
 
+When the sidecar is ready on the expected blobs ALPN, the same readiness probe
+advertises `blobs-in` and `blobs_node_id` for inbound blob attachments. The
+sidecar pulls client tickets into a private owner-only inbox and store outside
+the served root; that scratch data is never reachable through outbound ticket
+resolution and is removed after reading, on failure, or at sidecar startup.
+
 The model-facing `iroh_serve_files` tool is registered whenever `files_dir` is
 readable and the platform is supported. While the sidecar is downloading or
 starting, calls return a generic retryable error; `blobs-out` is advertised
@@ -1284,7 +1348,10 @@ Config keys (platform `gateway.platforms.iroh.*`, or env
   append-only deltas. A non-streamed reply arrives as a single delta followed by
   `done`.
 - **Inbound attachments.** Users can send images and files for the current turn,
-  and Hermes stages them for that turn. Replies remain streamed plain text.
+  and Hermes stages them for that turn. Inline base64 chunks work everywhere;
+  when the sidecar advertises `blobs-in`, opted-in clients may send blob tickets
+  instead and mixed inline/blob prompts retain declaration order. Replies remain
+  streamed plain text.
 - **Outbound files (optional).** When `files_dir` is configured (managed or
   external `blobsd` sidecar), `iroh_serve_files` + `blobs-out` deliver agent files
   to capable clients via `file_ref` (see *Outbound file delivery*); otherwise
@@ -1338,17 +1405,18 @@ remote; create the release for that tag in the GitHub UI.
 
 ### Paired UI release notes
 
-Protocol 3 is a breaking pair. Release notes must name the matching app and
-plugin versions and state that ALPN `iroh-channel/2` rejects unpaired peers.
+Protocol 4 is a breaking pair. Release notes must name the matching app and
+plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **3.8.1** (this plugin) with
+**Matching release pair:** `iroh-channel` **4.0.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
-**0.17.0**. Protocol 3, ALPN `iroh-channel/2`, and the generated UI contract
-(`ui_contract/manifest.json`, contract version 1, protocol 3) are released
-together; an unpaired peer is rejected before a prompt is read. Rollback means
-downgrading both to the previous paired release.
+**0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
+attachments, and the generated UI contract (`ui_contract/manifest.json`,
+contract version 1, protocol 3) are released together; an unpaired peer is
+rejected before a prompt is read. Rollback means downgrading both to the
+previous paired release.
 
 ## Tests
 

@@ -82,7 +82,7 @@ def _make_server(tmp_path, handler=None, *, allow_ids=(NODE_A,), **kwargs):
 
 def _hello(*features: str) -> FakeBi:
     return FakeBi(
-        _encode({"type": "hello", "protocol": 3, "features": list(features)})
+        _encode({"type": "hello", "protocol": 4, "features": list(features)})
     )
 
 

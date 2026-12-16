@@ -60,7 +60,7 @@ Ask the host operator.
 node id: 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29
 ticket: endpointabc123...
 endpoint: running
-alpn: iroh-channel/2
+alpn: iroh-channel/3
 relay: default
 allowlist entries: 0
 state dir: /home/you/.hermes/plugins/iroh-channel
@@ -154,7 +154,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-3 clients (`hermes-iroh-app` 0.17.0 paired with `iroh-channel` 3.8.1)
+Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 4.0.0)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`
@@ -236,7 +236,11 @@ Disabled by default and fail-closed. The normal setup is one setting:
    starts it, and pins its node id. No manual sidecar, key, or allowlist entry
    for the sidecar is needed. `iroh_serve_files` is registered as soon as the root
    is readable; calls return a retryable error while the sidecar downloads or
-   starts. `blobs-out` is advertised only when it is ready.
+   starts. `blobs-out` is advertised only when it is ready; the same readiness
+   probe also advertises `blobs-in` and the sidecar node id (`blobs_node_id`)
+   so opted-in clients can send large inbound attachments over iroh-blobs.
+   Inbound scratch bytes live in a private owner-only inbox/store outside the
+   served root and are deleted after reading, on failure, or at sidecar start.
 
 Caps: 10 paths/call, caption ≤2000, max file 256 GiB
 (`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`), 2 concurrent downloads/node
@@ -250,10 +254,11 @@ mirror can set `HERMES_IROH_BLOBSD_RELEASE_BASE` instead.
 
 **External hardened mode.** Run `blobsd` yourself (see
 `blobsd/README.md` and `blobsd/systemd/blobsd.service`) with `--root`,
-`--key`, `--socket`, `--store`, and `--allowlist`; allowlist its node id in
-the channel allowlist, then point `blobsd_socket` at it. The plugin detects
-and uses it as-is: it never downloads, starts, stops, or replaces an external
-sidecar.
+`--key`, `--socket`, `--store`, `--inbox`, `--inbound-store`, and
+`--allowlist`; allowlist its node id in the channel allowlist, then point
+`blobsd_socket` at it. The plugin detects and uses it as-is: it never
+downloads, starts, stops, or replaces an external sidecar. Inbound blob
+attachments remain inline when the sidecar is absent or not ready.
 
 | Issue | Solution |
 |-------|----------|
@@ -261,7 +266,8 @@ sidecar.
 | `files: starting` for minutes | First managed install is downloading; a 404/network failure retries five times quickly, then every five minutes. Check the gateway log for state, not paths |
 | `files: unavailable (checksum failed)` | The release asset did not match `SHA256SUMS.txt`; nothing was executed. Retry after the release finishes uploading |
 | `files: unavailable (control socket occupied)` | An unresponsive process the plugin did not start owns `blobsd_socket`; stop it or choose another socket |
-| `blobs-out` not advertised | Sidecar not ready at handshake time; check `files:` and the private `blobsd.log` |
+| `blobs-out` or `blobs-in` not advertised | Sidecar not ready or not reporting the expected blobs ALPN at handshake time; check `files:` and the private `blobsd.log` |
+| Blob attachment fails with `attachment_transfer_failed` | The sidecar could not fetch the client ticket; check sidecar readiness/connectivity and retry, or use inline attachments when `blobs-in` is unavailable |
 | Model can't find a file | Use a path relative to `files_dir`, no `..`, no absolute paths; archive directories first; it must be a regular file, symlink escapes rejected |
 
 **Platforms.** Linux assets are gnu builds from ubuntu-22.04 (glibc ≥ 2.35);
