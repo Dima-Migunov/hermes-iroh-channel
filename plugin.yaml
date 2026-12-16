@@ -13,7 +13,7 @@ provides_tools:
   - iroh_serve_files
 provides_hooks:
   - pre_tool_call
-version: 4.0.1
+version: 4.0.2
 # Matching paired app release (protocol 4, ALPN iroh-channel/3, blobs-in):
 matching_app: hermes-iroh-app@0.25.0
 description: >

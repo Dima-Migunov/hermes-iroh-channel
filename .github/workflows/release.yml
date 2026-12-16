@@ -33,7 +33,9 @@ jobs:
           fetch-depth: 0
 
       - name: Check out shared channel library
-        run: git clone --depth 1 "https://github.com/${{ github.repository_owner }}/hermes-channel-common.git" ../../hermes-channel-common
+        run: |
+          mkdir -p ../../hermes-channel-common
+          git clone --depth 1 "https://github.com/${{ github.repository_owner }}/hermes-channel-common.git" ../../hermes-channel-common/app
 
       - uses: actions/setup-python@v7
         with:

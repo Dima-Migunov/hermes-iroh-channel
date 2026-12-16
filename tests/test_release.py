@@ -122,7 +122,7 @@ def test_release_workflow_checks_out_the_shared_channel_library():
     )
 
     assert "hermes-channel-common.git" in workflow
-    assert "../../hermes-channel-common" in workflow
+    assert "../../hermes-channel-common/app" in workflow
 
 
 def test_release_guidance_requires_a_paired_protocol4_release():
