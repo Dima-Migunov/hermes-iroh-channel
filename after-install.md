@@ -156,7 +156,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.3.2)
+Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.4.0)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`
@@ -246,8 +246,12 @@ Disabled by default and fail-closed. The normal setup is one setting:
 
 Caps: 10 paths/call, caption ≤2000, max file 256 GiB
 (`HERMES_IROH_SERVE_FILES_MAX_FILE_BYTES`), 2 concurrent downloads/node
-(client-enforced). `/iroh_info` shows one `files:` line (`disabled`,
-`starting`, `ready (managed|external, version, alpn)`, or
+(client-enforced). Supported raster image offers also carry an optional bounded
+`preview` (base64 JPEG thumbnail) in `file_ref` so clients can show the image
+before download; if preview generation fails or the frame would overflow its
+64 KiB cap, the preview is omitted and the offer still succeeds. Tool results
+never include preview bytes, tickets, or paths. `/iroh_info` shows one `files:`
+line (`disabled`, `starting`, `ready (managed|external, version, alpn)`, or
 `unavailable (reason)`) without roots, socket paths, or tickets.
 
 **Air-gapped hosts.** Set `HERMES_IROH_BLOBSD_BIN=/path/to/blobsd`; the local

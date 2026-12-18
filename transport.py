@@ -50,6 +50,7 @@ MAX_FILE_REF_BYTES = 64 * 1024
 FILE_REF_ID_MAX = 64
 FILE_REF_NAME_MAX = 255
 FILE_REF_MIME_MAX = 255
+FILE_REF_PREVIEW_MAX_CHARS = 32768
 FILE_REF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # UI tool/wait/result and client ui_response frames use a separate 256 KiB cap.
 MAX_UI_FRAME_BYTES = 256 * 1024
@@ -1013,6 +1014,22 @@ def _valid_file_ref_name(name: Any) -> bool:
     return True
 
 
+def _valid_file_ref_preview(preview: Any) -> bool:
+    if not isinstance(preview, str) or not preview:
+        return False
+    if len(preview) > FILE_REF_PREVIEW_MAX_CHARS:
+        return False
+    if any(character.isspace() for character in preview):
+        return False
+    try:
+        decoded = base64.b64decode(preview, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if not decoded:
+        return False
+    return base64.b64encode(decoded).decode("ascii") == preview
+
+
 def file_ref_frame(
     *,
     frame_id: str,
@@ -1021,6 +1038,7 @@ def file_ref_frame(
     mime: str,
     size: int,
     ticket: str,
+    preview: Optional[str] = None,
 ) -> Optional[dict]:
     """Build one bounded ``file_ref`` frame, or None when it cannot be sent safely.
 
@@ -1036,6 +1054,8 @@ def file_ref_frame(
         "size": size,
         "ticket": ticket,
     }
+    if preview is not None:
+        frame["preview"] = preview
     if not validate_file_ref(frame):
         return None
     try:
@@ -1073,6 +1093,8 @@ def validate_file_ref(frame: Any) -> bool:
         return False
     ticket = frame.get("ticket")
     if not isinstance(ticket, str) or not ticket:
+        return False
+    if "preview" in frame and not _valid_file_ref_preview(frame["preview"]):
         return False
     return True
 
@@ -1119,6 +1141,8 @@ def parse_file_ref(raw: bytes) -> Optional[dict]:
         )
     except PromptError:
         return None
+    if "preview" in payload and not _valid_file_ref_preview(payload["preview"]):
+        payload = {key: value for key, value in payload.items() if key != "preview"}
     if not validate_file_ref(payload):
         return None
     # `id` uniqueness is enforced per-stream by the emitter; here just shape.
@@ -1993,6 +2017,7 @@ class StreamSession:
         mime: str,
         size: int,
         ticket: str,
+        preview: Optional[str] = None,
     ) -> bool:
         """Offer one file from any event loop.
 
@@ -2009,6 +2034,7 @@ class StreamSession:
                 mime=mime,
                 size=size,
                 ticket=ticket,
+                preview=preview,
             )
         future = asyncio.run_coroutine_threadsafe(
             self._emit_file_ref(
@@ -2018,6 +2044,7 @@ class StreamSession:
                 mime=mime,
                 size=size,
                 ticket=ticket,
+                preview=preview,
             ),
             self._loop,
         )
@@ -2032,6 +2059,7 @@ class StreamSession:
         mime: str,
         size: int,
         ticket: str,
+        preview: Optional[str] = None,
     ) -> bool:
         """Write one bounded ``file_ref`` frame before the terminal frame.
 
@@ -2043,18 +2071,26 @@ class StreamSession:
             return False
         if frame_id in self._file_ref_ids:
             return False
-        frame = file_ref_frame(
-            frame_id=frame_id,
-            tool_call_id=tool_call_id,
-            name=name,
-            mime=mime,
-            size=size,
-            ticket=ticket,
-        )
+        frame = None
+        encoded = b""
+        candidates = (preview, None) if preview is not None else (None,)
+        for candidate in candidates:
+            frame = file_ref_frame(
+                frame_id=frame_id,
+                tool_call_id=tool_call_id,
+                name=name,
+                mime=mime,
+                size=size,
+                ticket=ticket,
+                preview=candidate,
+            )
+            if frame is None:
+                continue
+            encoded = encode_frame(frame)
+            if len(encoded) <= MAX_FILE_REF_BYTES:
+                break
+            frame = None
         if frame is None:
-            return False
-        encoded = encode_frame(frame)
-        if len(encoded) > MAX_FILE_REF_BYTES:
             return False
         async with self._write_lock:
             written = await self._write_locked(frame, encoded=encoded)

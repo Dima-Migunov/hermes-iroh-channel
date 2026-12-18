@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -126,6 +127,70 @@ def test_file_ref_line_within_64kib():
     assert frame is None
 
 
+def _preview_b64(size_bytes: int = 64) -> str:
+    return base64.b64encode(b"\xff\xd8\xff" + b"x" * (size_bytes - 3)).decode("ascii")
+
+
+def test_file_ref_preview_roundtrip_and_validation():
+    preview = _preview_b64(128)
+    frame = transport.file_ref_frame(
+        frame_id="f1", tool_call_id="call-1", name="photo.png",
+        mime="image/png", size=3, ticket="OPAQUE-TICKET", preview=preview,
+    )
+    assert frame is not None
+    assert frame["preview"] == preview
+    assert transport.validate_file_ref(frame)
+    assert transport.parse_file_ref(transport.encode_frame(frame)) == frame
+
+    max_preview = base64.b64encode(b"\xff\xd8\xff" + b"x" * (24576 - 3)).decode("ascii")
+    assert len(max_preview) == transport.FILE_REF_PREVIEW_MAX_CHARS
+    max_frame = transport.file_ref_frame(
+        frame_id="f1", tool_call_id="call-1", name="photo.png",
+        mime="image/png", size=3, ticket="OPAQUE-TICKET", preview=max_preview,
+    )
+    assert max_frame is not None
+    assert len(transport.encode_frame(max_frame)) <= transport.MAX_FILE_REF_BYTES
+
+    bad_previews = [
+        "",
+        None,
+        5,
+        "not base64!",
+        " " + _preview_b64(32),
+        _preview_b64(32) + "\n",
+        _preview_b64(32)[:-1],
+        base64.b64encode(b"x" * 24577).decode("ascii"),
+    ]
+    for bad in bad_previews:
+        assert not transport.validate_file_ref(_ref(preview=bad)), bad
+        if bad is not None:
+            assert transport.file_ref_frame(
+                frame_id="f1", tool_call_id="call-1", name="photo.png",
+                mime="image/png", size=3, ticket="OPAQUE-TICKET", preview=bad,
+            ) is None
+    assert transport.file_ref_frame(
+        frame_id="f1", tool_call_id="call-1", name="photo.png",
+        mime="image/png", size=3, ticket="OPAQUE-TICKET", preview=None,
+    ) == transport.file_ref_frame(
+        frame_id="f1", tool_call_id="call-1", name="photo.png",
+        mime="image/png", size=3, ticket="OPAQUE-TICKET",
+    )
+
+
+def test_parse_file_ref_drops_only_invalid_preview():
+    raw = (json.dumps(_ref(preview="not-base64!")) + "\n").encode()
+    assert transport.parse_file_ref(raw) == _ref()
+    raw_oversized_preview = (
+        json.dumps(_ref(preview="A" * (transport.FILE_REF_PREVIEW_MAX_CHARS + 4)))
+        + "\n"
+    ).encode()
+    assert transport.parse_file_ref(raw_oversized_preview) == _ref()
+    raw_over_frame_cap = (
+        json.dumps(_ref(preview="A" * transport.MAX_FILE_REF_BYTES)) + "\n"
+    ).encode()
+    assert transport.parse_file_ref(raw_over_frame_cap) is None
+
+
 # --- StreamSession.emit_file_ref --------------------------------------------
 
 class _Send:
@@ -207,6 +272,74 @@ def test_emit_file_ref_from_a_worker_loop_runs_on_the_session_loop():
 
     assert result["ok"] is True
     assert send.loops and all(loop is session_loop for loop in send.loops)
+
+
+@pytest.mark.asyncio
+async def test_emit_file_ref_includes_valid_preview():
+    send = _Send()
+    sess = transport.StreamSession(send, node_id="n", session_id="s", chat_id="c")
+    sess.blobs_out_negotiated = True
+    await sess.start()
+    await sess.emit_tool("t", "serve_files", {})
+    preview = _preview_b64(64)
+
+    assert await sess.emit_file_ref(
+        frame_id="a", tool_call_id="t", name="photo.png", mime="image/png",
+        size=1, ticket="SECRET-TICKET", preview=preview,
+    ) is True
+
+    frame = json.loads(send.lines[-1])
+    assert frame["type"] == "file_ref"
+    assert frame["preview"] == preview
+    assert frame["ticket"] == "SECRET-TICKET"
+
+
+@pytest.mark.asyncio
+async def test_emit_file_ref_retries_without_preview_on_invalid_or_overflow():
+    max_preview = base64.b64encode(
+        b"\xff\xd8\xff" + b"x" * (24576 - 3)
+    ).decode("ascii")
+    cases = [
+        ("a", "not-base64!", "SECRET-TICKET"),
+        ("b", max_preview, "T" * 40000),
+    ]
+    for frame_id, preview, ticket in cases:
+        send = _Send()
+        sess = transport.StreamSession(
+            send, node_id="n", session_id="s", chat_id="c"
+        )
+        sess.blobs_out_negotiated = True
+        await sess.start()
+        await sess.emit_tool("t", "serve_files", {})
+
+        assert await sess.emit_file_ref(
+            frame_id=frame_id, tool_call_id="t", name="photo.png",
+            mime="image/png", size=1, ticket=ticket, preview=preview,
+        ) is True
+        await sess.finish()
+
+        ref_line = [line for line in send.lines if b'"file_ref"' in line][-1]
+        ref = json.loads(ref_line)
+        assert ref["type"] == "file_ref"
+        assert ref["ticket"] == ticket
+        assert "preview" not in ref
+        assert len(ref_line) <= transport.MAX_FILE_REF_BYTES
+
+
+def test_legacy_file_ref_without_preview_and_unknown_field_tolerance():
+    legacy = _ref()
+    assert transport.validate_file_ref(legacy)
+    encoded = transport.encode_frame(legacy)
+    assert transport.parse_file_ref(encoded) == legacy
+
+    preview = _preview_b64(32)
+    with_preview = transport.parse_file_ref(
+        transport.encode_frame(_ref(preview=preview))
+    )
+    assert with_preview["preview"] == preview
+    legacy_view = {key: with_preview[key] for key in legacy}
+    assert legacy_view == legacy
+    assert transport.validate_file_ref(legacy_view)
 
 
 @pytest.mark.asyncio

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
 from pathlib import Path
 
 import pytest
+from PIL import Image
+
+from hermes_channel_common import preview as preview_module
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -205,6 +209,101 @@ async def test_serve_files_success_emits_file_ref_no_tickets_to_model(tmp_path):
     assert em["ticket"].startswith("SECRET-TICKET")
     assert em["tool_call_id"] == "call-9"
     assert em["frame_id"] and len(em["frame_id"]) <= 64
+
+
+@pytest.mark.asyncio
+async def test_serve_files_offers_image_preview_without_leaking_it_to_model(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    Image.new("RGB", (64, 48), (40, 120, 200)).save(root / "photo.png", format="PNG")
+    socket_path = tmp_path / "blobsd.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+
+    async with FakeSidecar(socket_path, root):
+        result_json = await blobsd.serve_files(
+            service, {"paths": ["photo.png"]}, {"session_id": "s", "tool_call_id": "call-1"}, cfg,
+        )
+
+    result = json.loads(result_json)
+    assert result["ok"] is True
+    entry = result["files"][0]
+    assert entry["mime"] == "image/png"
+    assert "preview" not in entry
+    assert len(session.emitted) == 1
+    emission = session.emitted[0]
+    preview = emission["preview"]
+    assert isinstance(preview, str) and preview
+    assert preview not in result_json
+    assert base64.b64decode(preview, validate=True).startswith(b"\xff\xd8\xff")
+    assert "SECRET-TICKET" not in result_json
+    assert "ticket" not in entry
+    assert str(root) not in result_json
+
+
+@pytest.mark.asyncio
+async def test_serve_files_non_image_and_out_of_limits_images_have_no_preview(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "notes.txt").write_text("hello", encoding="utf-8")
+    with (root / "huge.png").open("wb") as handle:
+        handle.truncate(16 * 1024 * 1024 + 1)
+    Image.new("1", (8193, 1)).save(root / "wide.png", format="PNG")
+    socket_path = tmp_path / "blobsd.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+
+    async with FakeSidecar(socket_path, root):
+        out = json.loads(
+            await blobsd.serve_files(
+                service,
+                {"paths": ["notes.txt", "huge.png", "wide.png"]},
+                {"session_id": "s"},
+                cfg,
+            )
+        )
+
+    assert out["ok"] is True
+    assert out["offered"] == 3
+    assert len(session.emitted) == 3
+    assert all("preview" not in emission for emission in session.emitted)
+    assert "preview" not in json.dumps(out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["none", "raise"])
+async def test_serve_files_preview_failure_still_offers_image(
+    tmp_path, monkeypatch, failure
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    Image.new("RGB", (32, 32), (200, 60, 40)).save(root / "photo.png", format="PNG")
+    socket_path = tmp_path / "blobsd.sock"
+    session = FakeSession(negotiated=True)
+    service = FakeService(session)
+    cfg = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
+
+    def fake_preview(path, mime):
+        if failure == "raise":
+            raise RuntimeError("preview exploded")
+        return None
+
+    monkeypatch.setattr(preview_module, "image_preview_base64", fake_preview)
+    async with FakeSidecar(socket_path, root):
+        out = json.loads(
+            await blobsd.serve_files(
+                service, {"paths": ["photo.png"]}, {"session_id": "s"}, cfg
+            )
+        )
+
+    assert out["ok"] is True
+    assert out["offered"] == 1
+    assert len(session.emitted) == 1
+    assert session.emitted[0]["ticket"].startswith("SECRET-TICKET")
+    assert "preview" not in session.emitted[0]
+    assert "preview" not in json.dumps(out)
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
+from hermes_channel_common import preview as _preview
+
 # iroh-blobs ALPN this plugin expects the sidecar to serve (`/iroh-bytes/4`).
 BLOBS_ALPN_EXPECTED = "/iroh-bytes/4"
 
@@ -494,6 +496,17 @@ def guess_mime(name: str) -> str:
     return guessed[:255] or MIME_DEFAULT
 
 
+async def _preview_for(path: Path, mime: str) -> Optional[str]:
+    """Bounded JPEG preview for supported raster images; failures omit it."""
+    try:
+        if mime not in _preview.SUPPORTED_PREVIEW_MIMES:
+            return None
+        preview = await asyncio.to_thread(_preview.image_preview_base64, path, mime)
+    except Exception:
+        return None
+    return preview if isinstance(preview, str) and preview else None
+
+
 # ---------------------------------------------------------------------------
 # serve_files tool implementation
 # ---------------------------------------------------------------------------
@@ -661,11 +674,13 @@ async def serve_files(service: Any, args: Any, kwargs: dict, config: BlobsdConfi
         except OSError:
             return _failure("not found", name)
         rel_posix = resolved.relative_to(root).as_posix()
-        planned.append((name, guess_mime(name), size_probe, rel_posix))
+        mime = guess_mime(name)
+        preview = await _preview_for(resolved, mime)
+        planned.append((name, mime, size_probe, rel_posix, preview))
 
     entries = []
     emissions = []  # (frame kwargs); emit only after all tickets succeed
-    for name, mime, _size, rel_posix in planned:
+    for name, mime, _size, rel_posix, preview in planned:
         try:
             resp = await ticket(config.socket_path, rel_posix)
         except BlobsdError:
@@ -674,14 +689,17 @@ async def serve_files(service: Any, args: Any, kwargs: dict, config: BlobsdConfi
         if type(size) is not int or size <= 0:
             return _failure("file serving unavailable", name)
         ticket_value = resp["ticket"]
-        emissions.append({
+        emission = {
             "frame_id": secrets.token_hex(8),
             "tool_call_id": tool_call_id or "serve_files",
             "name": name,
             "mime": mime,
             "size": size,
             "ticket": ticket_value,  # secret: never returned to model, never logged
-        })
+        }
+        if preview:
+            emission["preview"] = preview
+        emissions.append(emission)
         entries.append({
             "name": name,
             "mime": mime,

@@ -1,6 +1,6 @@
 [project]
 name = "iroh-channel"
-version = "5.3.2"
+version = "5.4.0"
 description = "Peer-to-peer Iroh channel platform plugin for Hermes Agent"
 requires-python = ">=3.10"
 dependencies = [
@@ -9,6 +9,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = [
+    "Pillow>=12.0",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
     "jsonschema>=4.26",
