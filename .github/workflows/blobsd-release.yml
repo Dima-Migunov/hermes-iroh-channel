@@ -58,6 +58,9 @@ jobs:
 
   publish:
     needs: build
+    # Publish whatever platform builds finished; a failed matrix leg must not
+    # leave a release with zero assets.
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

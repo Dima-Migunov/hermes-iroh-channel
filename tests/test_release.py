@@ -100,6 +100,7 @@ def test_blobsd_release_workflow_attaches_sidecar_assets_to_plugin_release():
         assert asset in workflow
     assert "ref: ${{ inputs.tag }}" in workflow
     assert "sha256sum blobsd-* > SHA256SUMS.txt" in workflow
+    assert "if: always()" in workflow
     assert "gh release upload" in workflow
     assert "--repo" in workflow
     assert "SHA256SUMS.txt" in workflow
