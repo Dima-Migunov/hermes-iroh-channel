@@ -3,7 +3,6 @@ label: Iroh Channel
 kind: platform
 requires_plugins:
   - id: hermes-channel-common
-    version_range: ">=0.3,<0.4"
 provides_tools:
   - iroh_present
   - iroh_prompt_user
@@ -13,7 +12,7 @@ provides_tools:
   - iroh_serve_files
 provides_hooks:
   - pre_tool_call
-version: 5.3.0
+version: 5.3.1
 # Matching paired app release (protocol 4, ALPN iroh-channel/3, blobs-in):
 matching_app: hermes-iroh-app@0.25.0
 description: >
