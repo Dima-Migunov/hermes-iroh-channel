@@ -115,6 +115,24 @@ def test_pyproject_declares_iroh_range():
     assert any(dep.startswith("iroh>=1.2") and "<2" in dep for dep in dependencies)
 
 
+def test_pyproject_declares_floating_common_dependency():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = [dep.replace(" ", "") for dep in data["project"]["dependencies"]]
+
+    assert "hermes-channel-common>=0.5" in dependencies
+    assert not any("git+" in dep or dep.startswith("hermes-channel-common@") for dep in dependencies)
+    assert data["tool"]["uv"]["sources"]["hermes-channel-common"] == {
+        "git": "https://github.com/Dima-Migunov/hermes-channel-common.git"
+    }
+
+
+def test_manifest_does_not_require_the_shared_plugin():
+    text = MANIFEST.read_text(encoding="utf-8")
+
+    assert "requires_plugins" not in text
+    assert "hermes-channel-common" not in text
+
+
 def test_entry_point_imports_without_hermes_or_iroh(monkeypatch):
     for name in ("gateway", "gateway.config", "iroh"):
         monkeypatch.delitem(sys.modules, name, raising=False)
@@ -176,3 +194,23 @@ def test_install_docs_share_the_restart_handoff():
         assert (
             "Remote Desktop" in text and "another host" in text
         ), f"{name} omits the remote-host limitation"
+
+
+@pytest.mark.parametrize("name", ["README.md", "after-install.md"])
+def test_install_docs_describe_the_single_plugin_flow(name):
+    text = (ROOT / name).read_text(encoding="utf-8")
+
+    assert "requires_plugins" not in text
+    assert "hermes-channel-common --ref" not in text
+    assert "hermes plugins install Dima-Migunov/hermes-channel-common" not in text
+    assert "hermes-channel-common>=0.5" in text
+    assert "[tool.uv.sources]" in text
+
+
+def test_readme_documents_the_single_plugin_install_and_update_flow():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "hermes plugins install Dima-Migunov/hermes-iroh-channel" in text
+    assert "hermes plugins update iroh-channel" in text
+    assert "no separate shared plugin" in text
+    assert "no `rev`, `tag`, or `branch`" in text

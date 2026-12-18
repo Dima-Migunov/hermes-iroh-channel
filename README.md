@@ -48,8 +48,8 @@ This repository is the plugin directory: install it with
 
 | Path | Purpose |
 | --- | --- |
-| `plugin.yaml` | Hermes manifest (`kind: platform`, name `iroh-channel`); requires the `hermes-channel-common` library plugin |
-| `pyproject.toml` | Dependency declaration (`iroh>=1.2,<2`) and test extra |
+| `plugin.yaml` | Hermes manifest (`kind: platform`, name `iroh-channel`) |
+| `pyproject.toml` | Runtime dependencies (`iroh>=1.2,<2`, `hermes-channel-common>=0.5`) and test extra |
 | `__init__.py` | Import-light entry point delegating to `gateway_adapter.register` |
 | `transport.py` | Iroh endpoint, node identity, allowlist, frame codec, stream sessions |
 | `gateway_adapter.py` | Thin Iroh platform adapter built on `hermes_channel_common` |
@@ -62,13 +62,11 @@ plain Python environment. Hermes imports live inside `gateway_adapter.register()
 
 ## Installation
 
-Install the shared library plugin first; the channel plugin declares it in
-`requires_plugins`, so its package is in the environment when the adapter
-registers:
-
-```bash
-hermes plugins install Dima-Migunov/hermes-channel-common --ref <40-char sha> --yes-deps --enable
-```
+The plugin declares its shared library as a floating Python dependency:
+`hermes-channel-common>=0.5` in `project.dependencies` with
+`[tool.uv.sources] hermes-channel-common = { git = "https://github.com/Dima-Migunov/hermes-channel-common.git" }`
+and no `rev`, `tag`, or `branch`. Enabling the plugin resolves that package
+into the workspace; there is no separate shared plugin install or pinned SHA.
 
 ```bash
 # from GitHub
@@ -99,9 +97,11 @@ hermes config set gateway.platforms.iroh.enabled true
 ```
 
 `hermes plugins enable` is also the step that prepares the plugin's Python
-dependencies: Hermes reads `pyproject.toml` (`iroh>=1.2,<2`), asks for consent,
-and installs it into the managed environment. Do not `pip install iroh`
-yourself — a manually installed package is not part of that managed
+dependencies: Hermes reads `pyproject.toml` (`iroh>=1.2,<2` and
+`hermes-channel-common>=0.5`), asks for consent, and installs them into the
+managed environment. The shared package resolves from the plugin's
+`[tool.uv.sources]` git source, not from a separate plugin. Do not `pip install
+iroh` yourself — a manually installed package is not part of that managed
 environment and is not retained when Hermes rebuilds it.
 
 Enabling the plugin loads `register()`. The endpoint itself binds when the
@@ -225,6 +225,10 @@ hermes plugins check-updates
 hermes plugins update iroh-channel
 hermes gateway restart
 ```
+
+Resolution of the plugin's dependencies also picks up the current
+`hermes-channel-common` default-branch commit, so there is no separate shared
+plugin to update.
 
 If outbound file serving is configured (`files_dir` set, so the plugin supervises
 `blobsd`), stop the gateway before replacing the plugin directory:
@@ -1421,7 +1425,7 @@ plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **5.5.0** (this plugin) with
+**Matching release pair:** `iroh-channel` **5.6.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
 attachments, and the generated UI contract (`ui_contract/manifest.json`,
