@@ -72,6 +72,7 @@ def test_documented_hello_examples_match_the_codec():
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"new","description":"Start a new session (fresh session ID + history)","category":"Session","argument_mode":"text","args_hint":"[name]","aliases":["reset"]}]}',
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","models","model_modes"]}',
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","session-delete"]}',
+        '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","managed-files"]}',
         '{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in"],"blobs_node_id":"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"}',
     ]
     response = transport.parse_hello(lines[0].encode("utf-8") + b"\n")
@@ -102,9 +103,60 @@ def test_documented_hello_examples_match_the_codec():
         lines[0].encode("utf-8") + b"\n", session_delete=True
     )
     assert json.loads(lines[6]) == transport.parse_hello(
+        lines[0].encode("utf-8") + b"\n", managed_files=True
+    )
+    assert json.loads(lines[7]) == transport.parse_hello(
         lines[0].encode("utf-8") + b"\n",
         blobs_in_node_id="3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
     )
+
+
+def test_documented_managed_files_examples_match_the_codec():
+    lines = json_lines(section(readme_text(), "### Managed files"))
+
+    assert len(lines) == 11
+    assert transport.parse_managed_files_request(
+        lines[0].encode("utf-8") + b"\n"
+    ) == {"type": "files_list", "path": "/home/user/docs"}
+    listing = json.loads(lines[1])
+    assert transport.files_list_frame(listing) == listing
+    assert transport.parse_managed_files_request(
+        lines[2].encode("utf-8") + b"\n"
+    ) == {"type": "files_read", "path": "/home/user/docs/report.txt"}
+    read_start = json.loads(lines[3])
+    assert transport.files_read_start_frame(
+        read_start["path"],
+        read_start["name"],
+        read_start["size"],
+        read_start["mime_type"],
+    ) == read_start
+    assert transport.parse_managed_files_request(
+        lines[4].encode("utf-8") + b"\n"
+    ) == {
+        "type": "files_upload",
+        "path": "/home/user/docs/new.txt",
+        "size": 5,
+    }
+    ready = json.loads(lines[5])
+    assert transport.files_upload_ready_frame(ready["path"]) == ready
+    uploaded = json.loads(lines[6])
+    assert transport.files_upload_frame(uploaded["path"], uploaded["entry"]) == uploaded
+    assert transport.parse_managed_files_request(
+        lines[7].encode("utf-8") + b"\n"
+    ) == {"type": "files_mkdir", "path": "/home/user/docs/notes2"}
+    made_dir = json.loads(lines[8])
+    assert transport.files_mkdir_frame(
+        made_dir["path"], made_dir["entry"]
+    ) == made_dir
+    assert transport.parse_managed_files_request(
+        lines[9].encode("utf-8") + b"\n"
+    ) == {
+        "type": "files_delete",
+        "path": "/home/user/docs/notes2",
+        "recursive": True,
+    }
+    deleted = json.loads(lines[10])
+    assert transport.files_delete_frame(deleted["path"]) == deleted
 
 
 def test_documented_session_deletion_examples_match_the_codec():
@@ -206,6 +258,16 @@ def test_every_documented_error_value_is_implemented():
         transport.ERR_TIMEOUT,
         transport.ERR_UNAUTHORIZED,
         transport.ERR_INTERNAL,
+        transport.ERR_MANAGED_FILES_UNAVAILABLE,
+        transport.ERR_INVALID_PATH,
+        transport.ERR_PATH_FORBIDDEN,
+        transport.ERR_NOT_FOUND,
+        transport.ERR_NOT_A_FILE,
+        transport.ERR_NOT_A_DIRECTORY,
+        transport.ERR_CONFLICT,
+        transport.ERR_DIRECTORY_NOT_EMPTY,
+        transport.ERR_FILE_TOO_LARGE,
+        transport.ERR_IO_ERROR,
     }
     assert required <= documented
 
@@ -269,6 +331,32 @@ def test_documented_limits_match_constants():
     )
     assert (
         f"| Attachment inter-chunk idle deadline | {int(transport.ATTACHMENT_IDLE_TIMEOUT)} s |"
+        in text
+    )
+    assert (
+        f"| Managed-files listing frame | "
+        f"{transport.MAX_FILES_FRAME_BYTES // 1024} KiB "
+        f"({transport.MAX_FILES_FRAME_BYTES:,} bytes) |"
+        in text
+    )
+    assert (
+        f"| Managed-files listing entries | {transport.MAX_FILES_ENTRIES} |"
+        in text
+    )
+    assert (
+        f"| Managed-files file size | "
+        f"{transport.MAX_MANAGED_FILE_BYTES // (1024 * 1024)} MiB "
+        f"({transport.MAX_MANAGED_FILE_BYTES:,} bytes) per file |"
+        in text
+    )
+    assert (
+        f"| Managed-files stream chunk | "
+        f"{transport.FILE_TRANSFER_CHUNK_BYTES // 1024} KiB |"
+        in text
+    )
+    assert (
+        f"| Managed-files transfer idle timeout | "
+        f"{int(transport.FILE_TRANSFER_IDLE_TIMEOUT)} s |"
         in text
     )
 

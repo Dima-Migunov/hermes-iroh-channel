@@ -24,7 +24,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from hermes_channel_common.state import PrivateStateError, ensure_private_path
@@ -77,6 +77,24 @@ MODEL_CATALOG_FEATURE = "models"
 MODEL_MODES_FEATURE = "model_modes"
 # Server-advertised capability for the dedicated-stream `delete_session` frame.
 SESSION_DELETE_FEATURE = "session-delete"
+# Server-advertised capability (and client opt-in) for managed-files requests.
+MANAGED_FILES_FEATURE = "managed-files"
+FILES_LIST = "files_list"
+FILES_READ = "files_read"
+FILES_READ_START = "files_read_start"
+FILES_UPLOAD = "files_upload"
+FILES_UPLOAD_READY = "files_upload_ready"
+FILES_MKDIR = "files_mkdir"
+FILES_DELETE = "files_delete"
+MANAGED_FILES_REQUEST_TYPES = frozenset(
+    {FILES_LIST, FILES_READ, FILES_UPLOAD, FILES_MKDIR, FILES_DELETE}
+)
+MAX_FILES_FRAME_BYTES = 256 * 1024
+MAX_FILES_ENTRIES = 1000
+MAX_MANAGED_FILE_BYTES = 100 * 1024 * 1024
+MAX_MANAGED_PATH_BYTES = 4096
+FILE_TRANSFER_CHUNK_BYTES = 256 * 1024
+FILE_TRANSFER_IDLE_TIMEOUT = 30.0
 MAX_MODEL_PROVIDERS = 100
 MAX_MODELS_PER_PROVIDER = 500
 MAX_MODEL_IDS = 5000
@@ -128,6 +146,29 @@ ERR_ATTACHMENT_TRANSFER_FAILED = "attachment_transfer_failed"
 ERR_ATTACHMENT_REJECTED = "attachment_rejected"
 ERR_MODEL_CATALOG_UNAVAILABLE = "model_catalog_unavailable"
 ERR_SESSION_DELETE_UNAVAILABLE = "session_delete_unavailable"
+ERR_MANAGED_FILES_UNAVAILABLE = "managed_files_unavailable"
+ERR_INVALID_PATH = "invalid_path"
+ERR_PATH_FORBIDDEN = "path_forbidden"
+ERR_NOT_FOUND = "not_found"
+ERR_NOT_A_FILE = "not_a_file"
+ERR_NOT_A_DIRECTORY = "not_a_directory"
+ERR_CONFLICT = "conflict"
+ERR_DIRECTORY_NOT_EMPTY = "directory_not_empty"
+ERR_FILE_TOO_LARGE = "file_too_large"
+ERR_IO_ERROR = "io_error"
+MANAGED_FILES_ERROR_CODES = frozenset(
+    {
+        ERR_INVALID_PATH,
+        ERR_PATH_FORBIDDEN,
+        ERR_NOT_FOUND,
+        ERR_NOT_A_FILE,
+        ERR_NOT_A_DIRECTORY,
+        ERR_CONFLICT,
+        ERR_DIRECTORY_NOT_EMPTY,
+        ERR_FILE_TOO_LARGE,
+        ERR_IO_ERROR,
+    }
+)
 
 ERROR_VALUES = frozenset(
     {
@@ -146,6 +187,8 @@ ERROR_VALUES = frozenset(
         ERR_ATTACHMENT_REJECTED,
         ERR_MODEL_CATALOG_UNAVAILABLE,
         ERR_SESSION_DELETE_UNAVAILABLE,
+        ERR_MANAGED_FILES_UNAVAILABLE,
+        *MANAGED_FILES_ERROR_CODES,
     }
 )
 
@@ -1405,6 +1448,7 @@ def parse_hello(
     blobs_node_id: Optional[str] = None,
     models: bool = False,
     session_delete: bool = False,
+    managed_files: bool = False,
 ) -> dict:
     payload = _decode_json_object(
         raw,
@@ -1443,6 +1487,8 @@ def parse_hello(
         features.append(MODEL_MODES_FEATURE)
     if session_delete:
         features.append(SESSION_DELETE_FEATURE)
+    if managed_files:
+        features.append(MANAGED_FILES_FEATURE)
     return hello
 
 
@@ -1603,6 +1649,303 @@ def parse_delete_request(raw: bytes) -> Optional[str]:
     return session_id
 
 
+def _managed_field(obj: Any, name: str) -> Any:
+    """Read one field from a dict-like or attribute-backed service value."""
+    try:
+        if isinstance(obj, dict):
+            return obj.get(name)
+        try:
+            return obj[name]
+        except Exception:
+            return getattr(obj, name, None)
+    except Exception:
+        return None
+
+
+def _safe_managed_frame(
+    builder: Callable[..., Optional[dict]], *args: Any
+) -> Optional[dict]:
+    try:
+        return builder(*args)
+    except Exception:
+        return None
+
+
+def _validate_managed_path(path: str) -> str:
+    try:
+        encoded = path.encode("utf-8")
+    except UnicodeEncodeError:
+        raise PromptError(ERR_INVALID_PATH, "path is not valid UTF-8") from None
+    if "\x00" in path or len(encoded) > MAX_MANAGED_PATH_BYTES:
+        raise PromptError(ERR_INVALID_PATH, "invalid path")
+    return path
+
+
+def _managed_path_value(payload: dict, *, required: bool) -> Optional[str]:
+    if "path" not in payload:
+        if required:
+            raise PromptError(ERR_INVALID_PROMPT, "path is required")
+        return None
+    path = payload["path"]
+    if not isinstance(path, str):
+        raise PromptError(ERR_INVALID_PROMPT, "path must be a string")
+    return _validate_managed_path(path)
+
+
+def managed_files_request_type(raw: bytes) -> Optional[str]:
+    """The managed-files request type on a line, or None when not one."""
+    try:
+        payload = _decode_json_object(
+            raw, limit=MAX_PROMPT_BYTES, what="managed files request"
+        )
+    except PromptError:
+        return None
+    request_type = payload.get("type")
+    if isinstance(request_type, str) and request_type in MANAGED_FILES_REQUEST_TYPES:
+        return request_type
+    return None
+
+
+def parse_managed_files_request(raw: bytes) -> Optional[dict]:
+    """Parse one managed-files request line; None when it is another frame."""
+    payload = _decode_json_object(
+        raw, limit=MAX_PROMPT_BYTES, what="managed files request"
+    )
+    request_type = payload.get("type")
+    if not isinstance(request_type, str) or request_type not in MANAGED_FILES_REQUEST_TYPES:
+        return None
+    if request_type == FILES_LIST:
+        return {
+            "type": FILES_LIST,
+            "path": _managed_path_value(payload, required=False),
+        }
+    if request_type == FILES_READ:
+        return {
+            "type": FILES_READ,
+            "path": _managed_path_value(payload, required=True),
+        }
+    if request_type == FILES_UPLOAD:
+        path = _managed_path_value(payload, required=True)
+        if "size" not in payload:
+            raise PromptError(ERR_INVALID_PROMPT, "size is required")
+        size = payload["size"]
+        if type(size) is not int or size <= 0:
+            raise PromptError(ERR_INVALID_PROMPT, "size must be a positive integer")
+        if size > MAX_MANAGED_FILE_BYTES:
+            raise PromptError(ERR_FILE_TOO_LARGE, "upload exceeds the size limit")
+        return {"type": FILES_UPLOAD, "path": path, "size": size}
+    if request_type == FILES_MKDIR:
+        return {
+            "type": FILES_MKDIR,
+            "path": _managed_path_value(payload, required=True),
+        }
+    if request_type == FILES_DELETE:
+        path = _managed_path_value(payload, required=True)
+        recursive = payload.get("recursive")
+        if "recursive" not in payload or not isinstance(recursive, bool):
+            raise PromptError(ERR_INVALID_PROMPT, "recursive must be a boolean")
+        return {"type": FILES_DELETE, "path": path, "recursive": recursive}
+    return None
+
+
+def validate_files_entry(entry: Any) -> Optional[dict]:
+    """Clean one listing entry, or None when any required field is malformed."""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    path = entry.get("path")
+    if not isinstance(name, str) or not name:
+        return None
+    if not isinstance(path, str) or not path:
+        return None
+    is_directory = entry.get("is_directory")
+    if not isinstance(is_directory, bool):
+        return None
+    if not all(field in entry for field in ("size", "mtime", "mime_type")):
+        return None
+    size = entry.get("size")
+    if size is not None and (type(size) is not int or size < 0):
+        return None
+    mtime = entry.get("mtime")
+    if mtime is not None:
+        if isinstance(mtime, bool) or not isinstance(mtime, (int, float)):
+            return None
+        if not math.isfinite(mtime):
+            return None
+    mime_type = entry.get("mime_type")
+    if mime_type is not None and (not isinstance(mime_type, str) or not mime_type):
+        return None
+    broken_link = entry.get("broken_link", False)
+    if not isinstance(broken_link, bool):
+        return None
+    cleaned: dict[str, Any] = {
+        "name": name,
+        "path": path,
+        "is_directory": is_directory,
+    }
+    if broken_link:
+        cleaned["broken_link"] = True
+    cleaned["size"] = size
+    cleaned["mtime"] = mtime
+    cleaned["mime_type"] = mime_type
+    return cleaned
+
+
+def _clean_files_roots(value: Any) -> Optional[list[dict]]:
+    if not isinstance(value, (list, tuple)):
+        return None
+    roots: list[dict] = []
+    for root in value:
+        if not isinstance(root, dict):
+            return None
+        label = root.get("label")
+        path = root.get("path")
+        if not isinstance(label, str) or not label:
+            return None
+        if not isinstance(path, str) or not path:
+            return None
+        roots.append({"label": label, "path": path})
+    return roots or None
+
+
+def _bounded_files_frame(frame: dict) -> Optional[dict]:
+    try:
+        encoded = encode_frame(frame)
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) > MAX_FILES_FRAME_BYTES:
+        return None
+    return frame
+
+
+def files_list_frame(listing: Any) -> Optional[dict]:
+    """Validate and bound one listing frame to 256 KiB and 1000 entries."""
+    if not isinstance(listing, dict):
+        return None
+    path = listing.get("path")
+    if not isinstance(path, str) or not path:
+        return None
+    if "parent" not in listing:
+        return None
+    parent = listing.get("parent")
+    if parent is not None and (not isinstance(parent, str) or not parent):
+        return None
+    can_change_path = listing.get("can_change_path")
+    if not isinstance(can_change_path, bool):
+        return None
+    roots = _clean_files_roots(listing.get("roots"))
+    if roots is None:
+        return None
+    raw_entries = listing.get("entries")
+    if not isinstance(raw_entries, (list, tuple)):
+        return None
+    truncated = listing.get("truncated", False)
+    if not isinstance(truncated, bool):
+        return None
+    entries: list[dict] = []
+    for raw_entry in raw_entries:
+        if len(entries) >= MAX_FILES_ENTRIES:
+            truncated = True
+            break
+        entry = validate_files_entry(raw_entry)
+        if entry is None:
+            return None
+        entries.append(entry)
+    frame: dict[str, Any] = {
+        "type": FILES_LIST,
+        "path": path,
+        "parent": parent,
+        "can_change_path": can_change_path,
+        "roots": roots,
+        "entries": entries,
+    }
+    if truncated:
+        frame["truncated"] = True
+    while True:
+        try:
+            encoded = encode_frame(frame)
+        except (TypeError, ValueError):
+            return None
+        if len(encoded) <= MAX_FILES_FRAME_BYTES:
+            return frame
+        if not entries:
+            return None
+        entries.pop()
+        truncated = True
+        frame["truncated"] = True
+
+
+def files_read_start_frame(
+    path: Any, name: Any, size: Any, mime_type: Any
+) -> Optional[dict]:
+    if not isinstance(path, str) or not path:
+        return None
+    if not isinstance(name, str) or not name:
+        return None
+    if type(size) is not int or size < 0 or size > MAX_MANAGED_FILE_BYTES:
+        return None
+    if not isinstance(mime_type, str) or not mime_type:
+        return None
+    return _bounded_files_frame(
+        {
+            "type": FILES_READ_START,
+            "path": path,
+            "name": name,
+            "size": size,
+            "mime_type": mime_type,
+        }
+    )
+
+
+def files_upload_ready_frame(path: Any) -> Optional[dict]:
+    if not isinstance(path, str) or not path:
+        return None
+    return _bounded_files_frame({"type": FILES_UPLOAD_READY, "path": path})
+
+
+def _files_entry_result_frame(
+    frame_type: str, path: Any, entry: Any
+) -> Optional[dict]:
+    if not isinstance(path, str) or not path:
+        return None
+    cleaned = validate_files_entry(entry)
+    if cleaned is None:
+        return None
+    return _bounded_files_frame(
+        {"type": frame_type, "path": path, "entry": cleaned}
+    )
+
+
+def files_upload_frame(path: Any, entry: Any) -> Optional[dict]:
+    return _files_entry_result_frame(FILES_UPLOAD, path, entry)
+
+
+def files_mkdir_frame(path: Any, entry: Any) -> Optional[dict]:
+    return _files_entry_result_frame(FILES_MKDIR, path, entry)
+
+
+def files_delete_frame(path: Any) -> Optional[dict]:
+    if not isinstance(path, str) or not path:
+        return None
+    return _bounded_files_frame(
+        {"type": FILES_DELETE, "path": path, "deleted": True}
+    )
+
+
+def _managed_files_error_code(exc: BaseException) -> str:
+    if isinstance(exc, PromptError):
+        return exc.code
+    try:
+        code = getattr(exc, "code", None)
+    except Exception:
+        code = None
+    if isinstance(code, str) and code in MANAGED_FILES_ERROR_CODES:
+        return code
+    if isinstance(exc, OSError):
+        return ERR_IO_ERROR
+    return ERR_INTERNAL
+
+
 def parse_prompt(raw: bytes) -> Prompt:
     payload = _decode_json_object(
         raw, limit=MAX_PROMPT_BYTES, what="prompt"
@@ -1677,6 +2020,53 @@ class LineReader:
             return await asyncio.wait_for(_read(), timeout=timeout)
         except asyncio.TimeoutError as exc:
             raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
+
+    async def read_exact(
+        self,
+        count: int,
+        *,
+        timeout: Optional[float] = None,
+        chunk_size: Optional[int] = None,
+    ) -> AsyncIterator[bytes]:
+        """Yield exactly ``count`` bytes, draining buffered line leftovers first."""
+        if count < 0:
+            raise ValueError("count must be non-negative")
+        idle_timeout = (
+            FILE_TRANSFER_IDLE_TIMEOUT if timeout is None else timeout
+        )
+        chunk_limit = (
+            FILE_TRANSFER_CHUNK_BYTES if chunk_size is None else chunk_size
+        )
+        if chunk_limit <= 0:
+            raise ValueError("chunk_size must be positive")
+        remaining = count
+        while remaining > 0:
+            if not self._buffer:
+                try:
+                    received = await asyncio.wait_for(
+                        self._recv.read(min(remaining, chunk_limit)),
+                        timeout=idle_timeout,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise PromptError(
+                        ERR_TIMEOUT, "stream idle timeout"
+                    ) from exc
+                if not received:
+                    raise PromptError(
+                        ERR_INVALID_PROMPT,
+                        "stream ended before the declared size",
+                    )
+                if not isinstance(received, (bytes, bytearray, memoryview)):
+                    raise PromptError(
+                        ERR_INVALID_PROMPT, "invalid stream chunk"
+                    )
+                self._buffer.extend(received)
+            take = min(len(self._buffer), remaining, chunk_limit)
+            chunk = bytes(self._buffer[:take])
+            del self._buffer[:take]
+            remaining -= take
+            yield chunk
+
 
 async def read_attachment_line(
     reader: LineReader,
@@ -2257,6 +2647,7 @@ class ChannelServer:
         on_client_stop: Optional[
             Callable[[StreamSession], Awaitable[Any]]
         ] = None,
+        managed_files_handler: Any = None,
         bind_addr: Optional[str] = None,
         preset: Any = None,
         turn_timeout: float = DEFAULT_TURN_TIMEOUT,
@@ -2312,6 +2703,9 @@ class ChannelServer:
         self.session_delete_handler: Optional[
             Callable[[str, str], Awaitable[bool]]
         ] = None
+        # Shared ManagedFiles service (or compatible object). Absent hides
+        # the `managed-files` feature and answers `managed_files_unavailable`.
+        self.managed_files_handler: Any = managed_files_handler
         self.bind_addr = bind_addr
         self.preset = preset
         self.turn_timeout = turn_timeout
@@ -2968,6 +3362,408 @@ class ChannelServer:
         }
         await self._send_final(send, frame)
 
+    @staticmethod
+    def _log_managed_files_failure(exc: BaseException, code: str) -> None:
+        if code in MANAGED_FILES_ERROR_CODES:
+            return
+        logger.debug(
+            "iroh managed files failed: code=%s type=%s",
+            code,
+            type(exc).__name__,
+        )
+
+    async def _serve_managed_files(
+        self, send: Any, reader: LineReader, request: dict
+    ) -> None:
+        handler = self.managed_files_handler
+        if handler is None:
+            await self._send_error(send, ERR_MANAGED_FILES_UNAVAILABLE)
+            return
+        request_type = request["type"]
+        if request_type == FILES_LIST:
+            await self._serve_files_list(send, handler, request.get("path"))
+        elif request_type == FILES_READ:
+            await self._serve_files_read(send, handler, request["path"])
+        elif request_type == FILES_UPLOAD:
+            await self._serve_files_upload(
+                send, reader, handler, request["path"], request["size"]
+            )
+        elif request_type == FILES_MKDIR:
+            await self._serve_files_mkdir(send, handler, request["path"])
+        elif request_type == FILES_DELETE:
+            await self._serve_files_delete(
+                send, handler, request["path"], request["recursive"]
+            )
+        else:
+            await self._send_error(send, ERR_INVALID_PROMPT)
+
+    async def _serve_files_list(
+        self, send: Any, handler: Any, path: Optional[str]
+    ) -> None:
+        try:
+            listing = await asyncio.to_thread(handler.list_directory, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = _managed_files_error_code(exc)
+            self._log_managed_files_failure(exc, code)
+            await self._send_error(send, code)
+            return
+        frame = _safe_managed_frame(files_list_frame, listing)
+        if frame is None:
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        await self._send_final(send, frame)
+
+    async def _serve_files_mkdir(
+        self, send: Any, handler: Any, path: str
+    ) -> None:
+        try:
+            entry = await asyncio.to_thread(handler.create_directory, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = _managed_files_error_code(exc)
+            self._log_managed_files_failure(exc, code)
+            await self._send_error(send, code)
+            return
+        entry_path = _managed_field(entry, "path")
+        frame = _safe_managed_frame(files_mkdir_frame, entry_path, entry)
+        if frame is None:
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        await self._send_final(send, frame)
+
+    async def _serve_files_delete(
+        self, send: Any, handler: Any, path: str, recursive: bool
+    ) -> None:
+        try:
+            result = await asyncio.to_thread(
+                handler.delete_path, path, recursive=recursive
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = _managed_files_error_code(exc)
+            self._log_managed_files_failure(exc, code)
+            await self._send_error(send, code)
+            return
+        deleted = _managed_field(result, "deleted")
+        result_path = _managed_field(result, "path")
+        frame = (
+            _safe_managed_frame(files_delete_frame, result_path)
+            if deleted is True
+            else None
+        )
+        if frame is None:
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        await self._send_final(send, frame)
+
+    @staticmethod
+    async def _close_managed_handle(handle: Any) -> None:
+        try:
+            close = getattr(handle, "close", None)
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files handle lookup failed: %s",
+                type(exc).__name__,
+            )
+            return
+        if not callable(close):
+            return
+        try:
+            await asyncio.to_thread(close)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files handle close failed: %s",
+                type(exc).__name__,
+            )
+
+    @staticmethod
+    async def _write_files_bytes(send: Any, data: bytes) -> bool:
+        try:
+            await asyncio.wait_for(
+                send.write_all(data), timeout=FILE_TRANSFER_IDLE_TIMEOUT
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files write failed: %s", type(exc).__name__
+            )
+            return False
+        return True
+
+    @staticmethod
+    async def _finish_files_send(send: Any) -> None:
+        try:
+            await asyncio.wait_for(
+                send.finish(), timeout=FILE_TRANSFER_IDLE_TIMEOUT
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files stream close failed: %s",
+                type(exc).__name__,
+            )
+
+    @staticmethod
+    async def _abort_files_send(send: Any) -> None:
+        """Abort a failed download without waiting another idle window."""
+        candidate = None
+        try:
+            for name in ("reset", "abort", "stop"):
+                method = getattr(send, name, None)
+                if callable(method):
+                    candidate = (name, method)
+                    break
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files stream abort lookup failed: %s",
+                type(exc).__name__,
+            )
+            return
+        if candidate is None:
+            return
+        name, method = candidate
+        try:
+            try:
+                signature = inspect.signature(method)
+                required = [
+                    parameter
+                    for parameter in signature.parameters.values()
+                    if parameter.default is inspect.Parameter.empty
+                    and parameter.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                ]
+                args: tuple[Any, ...] = (0,) * len(required)
+            except (TypeError, ValueError):
+                args = ()
+            result = method(*args)
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(
+                    result,
+                    timeout=min(FILE_TRANSFER_IDLE_TIMEOUT, 0.5),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files stream %s failed: %s",
+                name,
+                type(exc).__name__,
+            )
+
+    async def _serve_files_read(
+        self, send: Any, handler: Any, path: str
+    ) -> None:
+        try:
+            opened = await asyncio.to_thread(handler.open_read, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = _managed_files_error_code(exc)
+            self._log_managed_files_failure(exc, code)
+            await self._send_error(send, code)
+            return
+        handle: Any = None
+        try:
+            handle = _managed_field(opened, "handle")
+            reader = getattr(handle, "read", None)
+            closer = getattr(handle, "close", None)
+            meta_path = _managed_field(opened, "path")
+            name = _managed_field(opened, "name")
+            size = _managed_field(opened, "size")
+            mime_type = _managed_field(opened, "mime_type")
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files metadata failed: %s",
+                type(exc).__name__,
+            )
+            await self._close_managed_handle(handle)
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        if not callable(reader) or not callable(closer):
+            await self._close_managed_handle(handle)
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        if type(size) is int and size > MAX_MANAGED_FILE_BYTES:
+            await self._close_managed_handle(handle)
+            await self._send_error(send, ERR_FILE_TOO_LARGE)
+            return
+        header = _safe_managed_frame(
+            files_read_start_frame, meta_path, name, size, mime_type
+        )
+        if header is None:
+            await self._close_managed_handle(handle)
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        completed = False
+        try:
+            if not await self._write_files_bytes(send, encode_frame(header)):
+                return
+            remaining = size
+            while remaining > 0:
+                try:
+                    chunk = await asyncio.to_thread(
+                        handle.read,
+                        min(FILE_TRANSFER_CHUNK_BYTES, remaining),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "iroh managed files read failed: %s",
+                        type(exc).__name__,
+                    )
+                    return
+                if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+                    logger.debug(
+                        "iroh managed files read ended before the declared size"
+                    )
+                    return
+                data = bytes(chunk)
+                if len(data) > remaining:
+                    data = data[:remaining]
+                if not data:
+                    logger.debug(
+                        "iroh managed files read ended before the declared size"
+                    )
+                    return
+                remaining -= len(data)
+                for start in range(0, len(data), FILE_TRANSFER_CHUNK_BYTES):
+                    piece = data[start : start + FILE_TRANSFER_CHUNK_BYTES]
+                    if not await self._write_files_bytes(send, piece):
+                        return
+            completed = True
+        finally:
+            await self._close_managed_handle(handle)
+            if completed:
+                await self._finish_files_send(send)
+            else:
+                await self._abort_files_send(send)
+
+    @staticmethod
+    async def _abort_upload(upload: Any) -> None:
+        try:
+            abort = getattr(upload, "abort", None)
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files upload abort lookup failed: %s",
+                type(exc).__name__,
+            )
+            return
+        if not callable(abort):
+            return
+        try:
+            await asyncio.to_thread(abort)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files upload abort failed: %s",
+                type(exc).__name__,
+            )
+
+    async def _serve_files_upload(
+        self,
+        send: Any,
+        reader: LineReader,
+        handler: Any,
+        path: str,
+        size: int,
+    ) -> None:
+        try:
+            upload = await asyncio.to_thread(handler.begin_upload, path, size)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = _managed_files_error_code(exc)
+            self._log_managed_files_failure(exc, code)
+            await self._send_error(send, code)
+            return
+        try:
+            write = getattr(upload, "write", None)
+            commit = getattr(upload, "commit", None)
+            abort = getattr(upload, "abort", None)
+            ready_path = _managed_field(upload, "path")
+        except Exception as exc:
+            logger.debug(
+                "iroh managed files upload metadata failed: %s",
+                type(exc).__name__,
+            )
+            await self._abort_upload(upload)
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        if not callable(write) or not callable(commit) or not callable(abort):
+            await self._abort_upload(upload)
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        ready = _safe_managed_frame(files_upload_ready_frame, ready_path)
+        if ready is None:
+            await self._abort_upload(upload)
+            await self._send_error(send, ERR_INTERNAL)
+            return
+        committed = False
+        aborted = False
+
+        async def abort_once() -> None:
+            nonlocal aborted
+            if aborted:
+                return
+            aborted = True
+            await self._abort_upload(upload)
+
+        try:
+            if not await self._write_files_bytes(send, encode_frame(ready)):
+                return
+            try:
+                async for chunk in reader.read_exact(
+                    size, timeout=FILE_TRANSFER_IDLE_TIMEOUT
+                ):
+                    await asyncio.to_thread(write, chunk)
+            except PromptError as exc:
+                await abort_once()
+                await self._send_error(send, exc.code)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                code = _managed_files_error_code(exc)
+                self._log_managed_files_failure(exc, code)
+                await abort_once()
+                await self._send_error(send, code)
+                return
+            try:
+                entry = await asyncio.to_thread(commit)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                code = _managed_files_error_code(exc)
+                self._log_managed_files_failure(exc, code)
+                await abort_once()
+                await self._send_error(send, code)
+                return
+            committed = True
+            entry_path = _managed_field(entry, "path")
+            frame = _safe_managed_frame(
+                files_upload_frame, entry_path, entry
+            )
+            if frame is None:
+                await self._send_error(send, ERR_INTERNAL)
+                return
+            await self._send_final(send, frame)
+        finally:
+            if not committed:
+                await abort_once()
+
     async def _serve_stream(
         self, bi_stream: Any, remote_id: str, connection_state: Any = None
     ) -> None:
@@ -2995,6 +3791,7 @@ class ChannelServer:
                 blobs_in_node_id=blobs_in[0] if blobs_in is not None else None,
                 models=self.model_catalog_provider is not None,
                 session_delete=self.session_delete_handler is not None,
+                managed_files=self.managed_files_handler is not None,
             )
         except PromptError as exc:
             if exc.code != ERR_INVALID_PROMPT:
@@ -3036,6 +3833,11 @@ class ChannelServer:
                 self._drop_blobs_in_client(remote_id, 0)
             await self._send_final(send, hello)
             return
+        # Re-check after reading the request line: a peer revoked while its
+        # request was in flight must not get control or prompt requests served.
+        if not self._authorize_stream(remote_id):
+            await self._send_error(send, ERR_UNAUTHORIZED)
+            return
         try:
             model_session_id = parse_models_request(raw)
         except PromptError as exc:
@@ -3052,15 +3854,25 @@ class ChannelServer:
         if delete_session_id is not None:
             await self._serve_session_delete(send, remote_id, delete_session_id)
             return
+        if managed_files_request_type(raw) is not None:
+            if (
+                self.managed_files_handler is None
+                or MANAGED_FILES_FEATURE not in self._active_features(remote_id)
+            ):
+                await self._send_error(send, ERR_MANAGED_FILES_UNAVAILABLE)
+                return
+            try:
+                managed_request = parse_managed_files_request(raw)
+            except PromptError as exc:
+                await self._send_error(send, exc.code)
+                return
+            if managed_request is not None:
+                await self._serve_managed_files(send, reader, managed_request)
+                return
         try:
             prompt = parse_prompt(raw)
         except PromptError as exc:
             await self._send_error(send, exc.code)
-            return
-        # Re-check after the handshake read: a peer revoked while its hello was
-        # in flight must not get a prompt served.
-        if not self._authorize_stream(remote_id):
-            await self._send_error(send, ERR_UNAUTHORIZED)
             return
         has_blob_attachments = any(
             attachment.ticket is not None for attachment in prompt.attachments

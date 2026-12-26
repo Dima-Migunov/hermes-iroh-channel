@@ -767,6 +767,9 @@ async def test_connect_wires_the_catalog_provider_and_hello_feature(
         self._endpoint = object()
 
     monkeypatch.setattr(transport.ChannelServer, "start", fake_start)
+    monkeypatch.setattr(
+        gateway_adapter, "build_managed_files_handler", lambda service: None
+    )
     service = gateway_adapter.ChannelService(
         key_store=transport.NodeKeyStore(
             path=tmp_path / "node.key", backend=FakeBackend()

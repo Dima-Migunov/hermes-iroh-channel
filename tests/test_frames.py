@@ -239,6 +239,16 @@ def test_error_constants_are_stable():
         transport.ERR_SESSION_DELETE_UNAVAILABLE
         == "session_delete_unavailable"
     )
+    assert transport.ERR_MANAGED_FILES_UNAVAILABLE == "managed_files_unavailable"
+    assert transport.ERR_INVALID_PATH == "invalid_path"
+    assert transport.ERR_PATH_FORBIDDEN == "path_forbidden"
+    assert transport.ERR_NOT_FOUND == "not_found"
+    assert transport.ERR_NOT_A_FILE == "not_a_file"
+    assert transport.ERR_NOT_A_DIRECTORY == "not_a_directory"
+    assert transport.ERR_CONFLICT == "conflict"
+    assert transport.ERR_DIRECTORY_NOT_EMPTY == "directory_not_empty"
+    assert transport.ERR_FILE_TOO_LARGE == "file_too_large"
+    assert transport.ERR_IO_ERROR == "io_error"
     assert transport.ERROR_VALUES == frozenset(
         {
             "invalid_prompt",
@@ -256,6 +266,16 @@ def test_error_constants_are_stable():
             "attachment_rejected",
             "model_catalog_unavailable",
             "session_delete_unavailable",
+            "managed_files_unavailable",
+            "invalid_path",
+            "path_forbidden",
+            "not_found",
+            "not_a_file",
+            "not_a_directory",
+            "conflict",
+            "directory_not_empty",
+            "file_too_large",
+            "io_error",
         }
     )
 

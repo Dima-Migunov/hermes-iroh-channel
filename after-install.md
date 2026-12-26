@@ -158,7 +158,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.7.2)
+Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.8.0)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`
@@ -229,8 +229,11 @@ instead of silently changing the identity.
 
 Disabled by default and fail-closed. The normal setup is one setting:
 
-1. Set `files_dir` to a readable read-only root (platform
+1. Set `files_dir` to a readable directory (platform
    `gateway.platforms.iroh.files_dir`, or env `HERMES_IROH_FILES_DIR`).
+   `iroh_serve_files` / `blobs-out` only reads this folder, but the
+   `managed-files` channel feature can also create, overwrite, and delete files
+   under it when a client opts in.
    Optionally set `blobsd_socket` (default
    `~/.hermes/plugins/iroh-channel/blobsd.sock`; env
    `HERMES_IROH_BLOBSD_SOCKET`).

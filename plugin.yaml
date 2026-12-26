@@ -10,7 +10,7 @@ provides_tools:
   - iroh_serve_files
 provides_hooks:
   - pre_tool_call
-version: 5.7.2
+version: 5.8.0
 # Matching paired app release (protocol 4, ALPN iroh-channel/3, blobs-in):
 matching_app: hermes-iroh-app@0.25.0
 description: >
@@ -60,10 +60,11 @@ optional_env:
     password: false
   - name: HERMES_IROH_FILES_DIR
     description: >
-      Read-only root directory served by the blobsd sidecar. Setting it enables
-      managed blobsd install/supervision on Linux and macOS (fail-closed on
-      Windows).
-    prompt: Served read-only root directory (or empty to disable file delivery)
+      Root directory served by the blobsd sidecar. Setting it enables managed
+      blobsd install/supervision on Linux and macOS (fail-closed on Windows).
+      Note: iroh_serve_files only reads this folder, but the managed-files
+      feature can also create, overwrite, and delete files under it.
+    prompt: Served root directory (or empty to disable file delivery)
     password: false
   - name: HERMES_IROH_BLOBSD_SOCKET
     description: >
@@ -86,7 +87,9 @@ optional_env:
 # (fail-closed).
 #
 # config keys (platform config `gateway.platforms.iroh.*`, or env below):
-#   files_dir       served read-only root directory (REQUIRED for serving)
+#   files_dir       served root directory (REQUIRED for serving); read-only for
+#                   `iroh_serve_files`, but a writable root for the negotiated
+#                   managed-files feature
 #   blobsd_socket   loopback control socket path
 #                   (default ~/.hermes/plugins/iroh-channel/blobsd.sock)
 # caps:

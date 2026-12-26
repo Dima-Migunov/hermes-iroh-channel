@@ -498,6 +498,13 @@ the server also lists `session-delete`:
 {"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","session-delete"]}
 ```
 
+When a managed-files handler is configured, the server also lists
+`managed-files`:
+
+```json
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","managed-files"]}
+```
+
 When the `blobsd` sidecar is ready and reports the expected iroh-blobs ALPN,
 the server also lists `blobs-in` and the 64-character hexadecimal sidecar node id
 as `blobs_node_id` (both omitted when the sidecar is unavailable):
@@ -575,6 +582,75 @@ an unclassified failure answers `internal_error` without details.
 A server that does not advertise `session-delete` answers a manual request with
 `session_delete_unavailable` and is otherwise unaffected.
 
+### Managed files
+
+A server with a managed-files handler lists the additive `managed-files`
+feature in its hello. A client opts in by listing `managed-files` in its own
+hello `features`; without a handler or mutual opt-in, a managed-files request
+answers `{"type":"error","message":"managed_files_unavailable"}`. Requests use a
+fresh dedicated bidirectional stream: one UTF-8 JSON object line of at most
+64 KiB (`invalid_prompt` for malformed JSON or fields, `prompt_too_large` over
+the line limit). They create no session, consume no prompt rate-limit slot, and
+invoke no agent.
+
+Roots follow the shared managed-files policy: `Home` plus, when configured and
+readable, the served-files folder (`files_dir` / `HERMES_IROH_FILES_DIR`) as
+`Served files`; `HERMES_DASHBOARD_FILES_ROOT` or a hosted `HERMES_HOME` of
+`/opt/data` instead locks access to one `Files` root with
+`can_change_path: false`. Listings default to home. `Served files` is a full
+managed-files root: an authorized, opted-in client can list, read, create,
+overwrite, and delete files under it. That is broader than `iroh_serve_files`
+outbound delivery, which itself remains read-only and only serves files from the
+folder.
+
+Request and response examples (each JSON line ends with `\n`):
+
+```json
+{"type":"files_list","path":"/home/user/docs"}
+{"type":"files_list","path":"/home/user/docs","parent":"/home/user","can_change_path":true,"roots":[{"label":"Home","path":"/home/user"},{"label":"Served files","path":"/srv/hermes-files"}],"entries":[{"name":"notes","path":"/home/user/docs/notes","is_directory":true,"size":null,"mtime":1700000000.0,"mime_type":null},{"name":"report.txt","path":"/home/user/docs/report.txt","is_directory":false,"size":5,"mtime":1700000000.0,"mime_type":"text/plain"}],"truncated":true}
+{"type":"files_read","path":"/home/user/docs/report.txt"}
+{"type":"files_read_start","path":"/home/user/docs/report.txt","name":"report.txt","size":5,"mime_type":"text/plain"}
+{"type":"files_upload","path":"/home/user/docs/new.txt","size":5}
+{"type":"files_upload_ready","path":"/home/user/docs/new.txt"}
+{"type":"files_upload","path":"/home/user/docs/new.txt","entry":{"name":"new.txt","path":"/home/user/docs/new.txt","is_directory":false,"size":5,"mtime":1700000000.0,"mime_type":"text/plain"}}
+{"type":"files_mkdir","path":"/home/user/docs/notes2"}
+{"type":"files_mkdir","path":"/home/user/docs/notes2","entry":{"name":"notes2","path":"/home/user/docs/notes2","is_directory":true,"size":null,"mtime":1700000000.0,"mime_type":null}}
+{"type":"files_delete","path":"/home/user/docs/notes2","recursive":true}
+{"type":"files_delete","path":"/home/user/docs/notes2","deleted":true}
+```
+
+- `files_list`: optional string `path`; replies one bounded `files_list` frame
+  with canonical `path`, nullable `parent`, `can_change_path`, ordered `roots`
+  (`label`, `path` pairs), `entries`, and optional `truncated: true`. Each entry
+  carries `name`, `path`, `is_directory`, optional `broken_link: true`, `size`,
+  `mtime`, and `mime_type`. The frame is at most 256 KiB and 1000 entries;
+  excess entries are omitted with `truncated: true`.
+- `files_read`: string `path`; refusals are one error frame (`not_found`,
+  `path_forbidden`, `not_a_file`, `file_too_large`) with no header or bytes.
+  Success is one `files_read_start` line, then exactly `size` raw bytes, then
+  the end of the send side; chunks are at most 256 KiB with a 30 s write idle
+  timeout.
+- `files_upload`: string `path` and positive integer `size` of at most 100 MiB
+  (zero or non-integer gives `invalid_prompt`; above 100 MiB gives
+  `file_too_large`). Path and size are validated, and `files_upload_ready` is
+  sent, before any body byte is accepted; refusals are one error frame
+  (`path_forbidden`, `conflict`, `invalid_path`, and the shared refusal codes).
+  The client then sends exactly `size` raw bytes with a 30 s read idle timeout;
+  the server commits atomically and replies `files_upload` with `path` and the
+  new `entry`. Short, aborted, stalled, or failed uploads remove the temporary
+  file and leave the destination unchanged.
+- `files_mkdir`: string `path`; creates missing parents and replies `files_mkdir`
+  with `path` and `entry`.
+- `files_delete`: string `path` and boolean `recursive`; replies `files_delete`
+  with `path` and `deleted: true`. Deleting a directory requires
+  `recursive: true` (`directory_not_empty` otherwise); sensitive paths, the
+  filesystem root, and allowed roots fail `path_forbidden`.
+
+Managed-files failures use the stable error values `managed_files_unavailable`,
+`invalid_path`, `path_forbidden`, `not_found`, `not_a_file`, `not_a_directory`,
+`conflict`, `directory_not_empty`, `file_too_large`, and `io_error`; unexpected
+failures answer `internal_error` without host paths or exception text.
+
 The hello stream creates no conversation, emits no `start`, and invokes no agent.
 Do not reuse it for a prompt. Open a separate stream for the actual turn. Legacy
 text-only clients need no hello.
@@ -607,6 +683,17 @@ for forward compatibility.
 | `models` | server → client | `type`: `"models"`, `providers`: array of provider rows, `current_model`: string, `current_provider`: string; one line capped at 1 MiB |
 | `delete_session` | client → server | `type`: `"delete_session"`, `session_id`: required string (same rules as a prompt) |
 | `delete_session` | server → client | `type`: `"delete_session"`, `session_id`: the requested id, `deleted`: boolean; one line |
+| `files_list` | client → server | `type`: `"files_list"`, optional `path`: string |
+| `files_list` | server → client | `type`: `"files_list"`, canonical `path`, nullable `parent`, `can_change_path`: boolean, ordered `roots`: `[{label, path}]`, `entries`: entry objects, optional `truncated`: `true`; at most 256 KiB and 1000 entries |
+| `files_read` | client → server | `type`: `"files_read"`, `path`: required string |
+| `files_read_start` | server → client | `type`: `"files_read_start"`, canonical `path`, `name`, `size`: byte count, `mime_type`; followed by exactly `size` raw bytes |
+| `files_upload` | client → server | `type`: `"files_upload"`, `path`: required string, `size`: positive integer ≤ 100 MiB |
+| `files_upload_ready` | server → client | `type`: `"files_upload_ready"`, canonical `path`; followed by exactly `size` raw upload bytes |
+| `files_upload` | server → client | `type`: `"files_upload"`, canonical `path`, `entry`: new entry object |
+| `files_mkdir` | client → server | `type`: `"files_mkdir"`, `path`: required string |
+| `files_mkdir` | server → client | `type`: `"files_mkdir"`, canonical `path`, `entry`: new directory entry object |
+| `files_delete` | client → server | `type`: `"files_delete"`, `path`: required string, `recursive`: required boolean |
+| `files_delete` | server → client | `type`: `"files_delete"`, canonical `path`, `deleted`: `true` |
 | `prompt` | client → server | `type`: `"prompt"`, `text`: string, `session_id`: optional string, `attachments`: optional metadata array (an entry may carry `ticket` for a blob transfer) |
 | `attachment` | client → server | `type`: `"attachment"`, `id`: declared attachment id, `data`: canonical base64 string; only for entries without a `ticket` |
 | `start` | server → client | `type`: `"start"`, `session_id`: the session id used |
@@ -996,6 +1083,12 @@ without repair.
 | Prompt read timeout | 30 s |
 | Attachment upload total deadline | 120 s from prompt receipt |
 | Attachment inter-chunk idle deadline | 30 s |
+| Managed-files request line | 64 KiB (65,536 bytes) |
+| Managed-files listing frame | 256 KiB (262,144 bytes) |
+| Managed-files listing entries | 1000 |
+| Managed-files file size | 100 MiB (104,857,600 bytes) per file |
+| Managed-files stream chunk | 256 KiB |
+| Managed-files transfer idle timeout | 30 s |
 | Turn timeout | 600 s (`HERMES_IROH_TURN_TIMEOUT`) |
 | Pending incoming handshakes | 32 (`HERMES_IROH_MAX_PENDING_HANDSHAKES`) |
 | Concurrent connections | 64 |
@@ -1051,6 +1144,16 @@ Different session ids, or different node ids, run concurrently.
 | `response_too_large` | The assistant response exceeded `HERMES_IROH_MAX_RESPONSE_BYTES`; forwarding stopped after one terminal error |
 | `model_catalog_unavailable` | The model catalog accessors are missing, returned nothing, or raised; prompts and sessions are unaffected |
 | `session_delete_unavailable` | The gateway session-deletion path is missing; nothing was deleted and prompts are unaffected |
+| `managed_files_unavailable` | No managed-files handler is configured, the client did not opt in to `managed-files`, or the feature is not active for the node |
+| `invalid_path` | A managed-files path is non-absolute, contains `..` or NUL, exceeds 4096 bytes, or is otherwise rejected by the path policy; a missing or blank path selects the default path (home) |
+| `path_forbidden` | The path is sensitive, outside the allowed roots, or protected from deletion |
+| `not_found` | The requested path does not exist or is unavailable |
+| `not_a_file` | A `files_read` target is not a regular file (for example, a directory) |
+| `not_a_directory` | A `files_list` target is not a directory |
+| `conflict` | A managed-files operation conflicts with the target type, such as creating or uploading over a directory or a file parent |
+| `directory_not_empty` | `files_delete` targeted a directory without `recursive: true` |
+| `file_too_large` | A managed-files read or upload exceeds 100 MiB |
+| `io_error` | A managed-files filesystem operation failed unexpectedly; no host path or detail is sent |
 
 ### Client/server compatibility
 
@@ -1072,10 +1175,11 @@ A protocol-4 client must not interpret `unauthorized`, `rate_limited`,
 `timeout`, or a transport failure as a version mismatch. See
 [Rollout and rollback](#rollout-and-rollback).
 
-The `blobs-in`, `models`, `session-delete`, and `commands` hello capabilities
-are additive within protocol 4: a client requests each only when the server
-advertises it, and a server that predates one simply never advertises it. Inline
-attachment chunks remain the fallback when `blobs-in` is absent.
+The `blobs-in`, `models`, `session-delete`, `commands`, and `managed-files`
+hello capabilities are additive within protocol 4: a client requests each only
+when the server advertises it, and a server that predates one simply never
+advertises it. Inline attachment chunks remain the fallback when `blobs-in` is
+absent.
 
 ### Rollout and rollback
 
@@ -1332,8 +1436,9 @@ args/results).
 
 Config keys (platform `gateway.platforms.iroh.*`, or env
 `HERMES_IROH_FILES_DIR` / `HERMES_IROH_BLOBSD_SOCKET`):
-`files_dir` (required for serving; read-only root), `blobsd_socket`
-(default `~/.hermes/plugins/iroh-channel/blobsd.sock`).
+`files_dir` (required for serving; `iroh_serve_files` only reads it, but the
+managed-files feature can also create, overwrite, and delete files under it),
+`blobsd_socket` (default `~/.hermes/plugins/iroh-channel/blobsd.sock`).
 
 - **Managed mode (default).** Only `files_dir` is required. The sidecar binary
   comes from the matching plugin release; a download failure retries five times
@@ -1425,7 +1530,7 @@ plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **5.7.2** (this plugin) with
+**Matching release pair:** `iroh-channel` **5.8.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
 attachments, and the generated UI contract (`ui_contract/manifest.json`,

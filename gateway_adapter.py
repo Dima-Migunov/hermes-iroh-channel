@@ -293,6 +293,58 @@ def _fallback_command_catalog() -> list[dict]:
     return _library_fallback_command_catalog(_PLUGIN_COMMANDS)
 
 
+def _readable_directory(raw: Any) -> Optional[Path]:
+    if raw is None:
+        return None
+    try:
+        text = os.fspath(raw)
+    except TypeError:
+        return None
+    if not isinstance(text, str) or not text.strip() or "\x00" in text:
+        return None
+    try:
+        path = Path(text).expanduser().resolve(strict=True)
+        if not path.is_dir():
+            return None
+        if not os.access(path, os.R_OK | os.X_OK):
+            return None
+        with os.scandir(path):
+            pass
+        return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _served_files_root(service: "ChannelService") -> Optional[Path]:
+    config = getattr(service, "blobsd_config", None)
+    raw = getattr(config, "files_dir", None) if config is not None else None
+    if raw is None:
+        raw = os.environ.get("HERMES_IROH_FILES_DIR")
+    return _readable_directory(raw)
+
+
+def build_managed_files_handler(service: "ChannelService") -> Any:
+    """Build the shared managed-files service; None keeps the feature hidden."""
+    try:
+        from hermes_channel_common.managed_files import ManagedFiles
+    except Exception as exc:
+        logger.warning(
+            "iroh managed files unavailable: shared library import failed (%s)",
+            type(exc).__name__,
+        )
+        return None
+    try:
+        return ManagedFiles.from_environment(
+            served_root=_served_files_root(service)
+        )
+    except Exception as exc:
+        logger.warning(
+            "iroh managed files unavailable: root policy failed (%s)",
+            type(exc).__name__,
+        )
+        return None
+
+
 class ChannelService:
     """Process-wide transport owner shared by the adapter and commands."""
 
@@ -500,6 +552,9 @@ class ChannelService:
             server.blobs_in_probe = self.blobs_in_probe
             server.blobs_receive = self.receive_inbound_blob
             server.command_catalog_provider = build_command_catalog
+            server.managed_files_handler = await asyncio.to_thread(
+                build_managed_files_handler, self
+            )
             await server.start()
             self.server = server
             self.core.ui.server = server
