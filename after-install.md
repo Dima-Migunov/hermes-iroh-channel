@@ -158,7 +158,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.8.0)
+Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.9.0)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`
