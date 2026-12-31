@@ -49,7 +49,7 @@ This repository is the plugin directory: install it with
 | Path | Purpose |
 | --- | --- |
 | `plugin.yaml` | Hermes manifest (`kind: platform`, name `iroh-channel`) |
-| `pyproject.toml` | Runtime dependencies (`iroh>=1.2,<2`, `hermes-channel-common>=0.5`) and test extra |
+| `pyproject.toml` | Runtime dependencies (`iroh>=2.0,<3`, `hermes-channel-common>=0.5`) and test extra |
 | `__init__.py` | Import-light entry point delegating to `gateway_adapter.register` |
 | `transport.py` | Iroh endpoint, node identity, allowlist, frame codec, stream sessions |
 | `gateway_adapter.py` | Thin Iroh platform adapter built on `hermes_channel_common` |
@@ -97,7 +97,7 @@ hermes config set gateway.platforms.iroh.enabled true
 ```
 
 `hermes plugins enable` is also the step that prepares the plugin's Python
-dependencies: Hermes reads `pyproject.toml` (`iroh>=1.2,<2` and
+dependencies: Hermes reads `pyproject.toml` (`iroh>=2.0,<3` and
 `hermes-channel-common>=0.5`), asks for consent, and installs them into the
 managed environment. The shared package resolves from the plugin's
 `[tool.uv.sources]` git source, not from a separate plugin. Do not `pip install
@@ -1229,7 +1229,7 @@ import iroh
 
 
 async def main(ticket: str) -> None:
-    iroh.iroh_ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+    iroh.iroh_ffi.uniffi_set_default_event_loop(asyncio.get_running_loop())
     client = await iroh.Endpoint.bind(
         iroh.EndpointOptions(
             preset=iroh.preset_n0(),
@@ -1530,7 +1530,7 @@ plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **5.9.0** (this plugin) with
+**Matching release pair:** `iroh-channel` **5.9.1** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
 attachments, and the generated UI contract (`ui_contract/manifest.json`,

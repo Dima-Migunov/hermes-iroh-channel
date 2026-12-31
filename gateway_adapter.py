@@ -861,7 +861,7 @@ def _endpoint_hint(*, node_id_missing: bool) -> str:
     if not transport.iroh_available():
         return (
             "the iroh Python package is not importable; run "
-            "hermes plugins enable iroh-channel to install iroh>=1.2,<2 and "
+            "hermes plugins enable iroh-channel to install iroh>=2.0,<3 and "
             "accept the dependency prompt"
         )
     if node_id_missing:
@@ -1453,7 +1453,7 @@ def register(ctx: Any) -> None:
         logger.warning(
             "iroh SDK is not importable; the iroh platform stays unavailable "
             "until `hermes plugins enable iroh-channel` installs "
-            "iroh>=1.2,<2 and the gateway is restarted"
+            "iroh>=2.0,<3 and the gateway is restarted"
         )
 
     service = ChannelService.get()
@@ -1590,7 +1590,7 @@ def _register_platform(
         "emoji": "\U0001f517",
         "install_hint": (
             "The iroh Python package is not importable in the Hermes "
-            "environment. Declare it in pyproject.toml (iroh>=1.2,<2) and "
+            "environment. Declare it in pyproject.toml (iroh>=2.0,<3) and "
             "re-enable the plugin so Hermes prepares its dependencies."
         ),
     }

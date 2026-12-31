@@ -54,7 +54,7 @@ async def _register_uniffi_event_loop():
         try:
             import iroh
 
-            iroh.iroh_ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+            iroh.iroh_ffi.uniffi_set_default_event_loop(asyncio.get_running_loop())
         except (ImportError, AttributeError):
             pass
     yield

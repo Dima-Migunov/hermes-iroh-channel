@@ -141,7 +141,7 @@ restarting; the plugin creates or tightens the directory and files on startup.
 ### Dependency check
 
 The plugin loads without the Python SDK, but the platform stays unavailable and
-starts no endpoint. `hermes plugins enable` is what prepares `iroh>=1.2,<2` and
+starts no endpoint. `hermes plugins enable` is what prepares `iroh>=2.0,<3` and
 `hermes-channel-common>=0.5` from `pyproject.toml`; the shared package resolves
 from the plugin's `[tool.uv.sources]` git source, with no separate shared plugin
 install or pinned SHA. It asks for consent before installing into the managed
@@ -158,7 +158,7 @@ and is not retained when Hermes rebuilds that environment.
 
 ### Interactive blocks
 
-Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.9.0)
+Protocol-4 clients (`hermes-iroh-app` 0.25.0 paired with `iroh-channel` 5.9.1)
 receive generated-UI tools when `ctx.register_tool` is available and a valid
 generated `ui_contract/` is packaged. Interactive blocks are available only
 when registration succeeds. Three tools are registered in the `iroh`

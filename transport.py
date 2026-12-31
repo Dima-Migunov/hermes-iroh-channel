@@ -2834,7 +2834,7 @@ class ChannelServer:
             self.rejection_count = 0
             self._suppressed_rejections = 0
             self._last_rejection_log = 0.0
-            iroh.iroh_ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+            iroh.iroh_ffi.uniffi_set_default_event_loop(asyncio.get_running_loop())
             secret = self.key_store.load_or_create()
             relay_config = self.relay
             if relay_config is None:

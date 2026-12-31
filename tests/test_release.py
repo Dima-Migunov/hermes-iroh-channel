@@ -229,7 +229,7 @@ def test_last_release_tag_returns_none_without_tags(monkeypatch):
 def test_update_versions_rewrites_both_files(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "iroh-channel"\nversion = "1.2.3"\n'
-        'dependencies = ["iroh>=1.2,<2"]\n',
+        'dependencies = ["iroh>=2.0,<3"]\n',
         encoding="utf-8",
     )
     (tmp_path / "plugin.yaml").write_text(
@@ -249,7 +249,7 @@ def test_update_versions_rewrites_both_files(tmp_path):
     release.update_versions(tmp_path, "2.0.0")
 
     assert release.read_versions(tmp_path) == ("2.0.0", "2.0.0")
-    assert 'dependencies = ["iroh>=1.2,<2"]' in (
+    assert 'dependencies = ["iroh>=2.0,<3"]' in (
         tmp_path / "pyproject.toml"
     ).read_text(encoding="utf-8")
     assert "label: Iroh Channel" in (tmp_path / "plugin.yaml").read_text(

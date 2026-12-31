@@ -112,7 +112,7 @@ def test_pyproject_declares_iroh_range():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies = [dep.replace(" ", "") for dep in data["project"]["dependencies"]]
 
-    assert any(dep.startswith("iroh>=1.2") and "<2" in dep for dep in dependencies)
+    assert any(dep.startswith("iroh>=2.0") and "<3" in dep for dep in dependencies)
 
 
 def test_pyproject_declares_floating_common_dependency():

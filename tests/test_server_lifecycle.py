@@ -122,7 +122,7 @@ def install_fake_iroh(
         bind = staticmethod(bind_func)
 
     fake = SimpleNamespace(
-        iroh_ffi=SimpleNamespace(uniffi_set_event_loop=lambda loop: None),
+        iroh_ffi=SimpleNamespace(uniffi_set_default_event_loop=lambda loop: None),
         preset_n0=lambda: "preset",
         RelayMode=FakeRelayMode,
         EndpointOptions=FakeEndpointOptions,

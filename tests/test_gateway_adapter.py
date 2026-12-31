@@ -4907,7 +4907,7 @@ def test_register_warns_once_when_iroh_sdk_is_missing(
     ]
     assert len(warnings) == 1
     assert "hermes plugins enable iroh-channel" in warnings[0]
-    assert "iroh>=1.2,<2" in warnings[0]
+    assert "iroh>=2.0,<3" in warnings[0]
     gateway_adapter.ChannelService.reset()
 
 

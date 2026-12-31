@@ -23,7 +23,7 @@ async def run_documented_walkthrough(
     """The exact client sequence from README "Client walkthrough"."""
     import iroh
 
-    iroh.iroh_ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+    iroh.iroh_ffi.uniffi_set_default_event_loop(asyncio.get_running_loop())
     options: dict = {
         "preset": iroh.preset_minimal(),
         "bind_addr": "127.0.0.1:0",
@@ -126,7 +126,7 @@ def test_readme_walkthrough_uses_the_same_calls():
     )
 
     for fragment in (
-        "iroh.iroh_ffi.uniffi_set_event_loop",
+        "iroh.iroh_ffi.uniffi_set_default_event_loop",
         "iroh.Endpoint.bind(",
         "iroh.EndpointTicket.from_string(ticket).endpoint_addr()",
         'await client.connect(addr, b"iroh-channel/3")',
