@@ -346,8 +346,8 @@ the node id is stable across restarts, updates, and reinstalls.
 - `hermes plugins remove` deletes only the plugin checkout: external state stays
   owner-only and is reused on reinstall. Delete it explicitly per profile to
   reset identity and data, for example
-  `rm -rf ~/.hermes/plugin-state/iroh-channel` (or
-  `~/.hermes/profiles/<profile>/plugin-state/iroh-channel`); other profiles'
+  `rm -rf "${HOME}/.hermes/plugin-state/iroh-channel"` (or
+  `${HOME}/.hermes/profiles/<profile>/plugin-state/iroh-channel`); other profiles'
   state is untouched. If the plugin is disabled, Hermes loads no code: enable
   or load it once to migrate before deleting or updating a disabled legacy copy.
 

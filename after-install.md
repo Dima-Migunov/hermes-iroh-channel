@@ -218,8 +218,8 @@ stays owner-only. Delete it explicitly per profile to reset identity and data
 (other profiles' state is untouched):
 
 ```bash
-rm -rf ~/.hermes/plugin-state/iroh-channel
-rm -rf ~/.hermes/profiles/<profile>/plugin-state/iroh-channel
+rm -rf "${HOME}/.hermes/plugin-state/iroh-channel"
+rm -rf "${HOME}/.hermes/profiles/<profile>/plugin-state/iroh-channel"
 ```
 
 The key is created once and never regenerated; a malformed key makes startup fail
