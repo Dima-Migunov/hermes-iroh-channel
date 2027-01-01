@@ -4890,6 +4890,41 @@ def fake_hermes(monkeypatch):
         _FAKE_PLATFORM_NAMES.clear()
 
 
+def test_register_migrates_legacy_state_when_platform_is_disabled(
+    fake_hermes, monkeypatch, tmp_path
+):
+    for name in (
+        "HERMES_IROH_STATE_DIR",
+        "HERMES_IROH_KEY_PATH",
+        "HERMES_IROH_BLOBSD_SOCKET",
+        "HERMES_IROH_FILES_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    home = tmp_path / "hermes-home"
+    plugin = home / "profiles" / "work" / "plugins" / "iroh-channel"
+    plugin.mkdir(parents=True)
+    (plugin / "node.key").write_bytes(b"\x07" * transport.SECRET_KEY_BYTES)
+    (plugin / "node.key").chmod(0o600)
+    (plugin / "allowlist.json").write_text(
+        '{"allowed_node_ids": []}', encoding="utf-8"
+    )
+    monkeypatch.setattr(transport, "PLUGIN_DIR", plugin)
+    ctx = FakeContext()
+
+    gateway_adapter.register(ctx)
+
+    state_dir = home / "profiles" / "work" / "plugin-state" / "iroh-channel"
+    assert (state_dir / "node.key").read_bytes() == (
+        b"\x07" * transport.SECRET_KEY_BYTES
+    )
+    assert (state_dir / "allowlist.json").is_file()
+    assert not (plugin / "node.key").exists()
+    service = gateway_adapter.ChannelService.get()
+    assert service.blobsd_manager is None
+    assert service.server is None
+    gateway_adapter.ChannelService.reset()
+
+
 def test_register_warns_once_when_iroh_sdk_is_missing(
     fake_hermes, monkeypatch, caplog
 ):

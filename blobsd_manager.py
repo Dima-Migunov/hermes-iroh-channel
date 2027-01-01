@@ -28,9 +28,20 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
-    from . import blobsd as iroh_blobsd
+    from . import _sibling
 except ImportError:
-    import blobsd as iroh_blobsd
+    import _sibling
+
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
+        != Path(__file__).resolve().parent
+    ):
+        raise ImportError(
+            "refusing to load _sibling from outside the plugin directory"
+        ) from None
+
+iroh_blobsd = _sibling.import_sibling("blobsd", __package__, __file__)
 
 from hermes_channel_common.state import PrivateStateError, ensure_private_path
 
@@ -496,6 +507,7 @@ class BlobsdManager:
         allowlist: Any,
         allowlist_path: Path,
         plugin_yaml: Path,
+        scope_token: Optional[str] = None,
         env: Optional[dict] = None,
     ) -> None:
         self.config = config
@@ -504,6 +516,11 @@ class BlobsdManager:
         self.allowlist = allowlist
         self.allowlist_path = Path(allowlist_path)
         self.plugin_yaml = Path(plugin_yaml)
+        self.scope_token = (
+            str(scope_token)
+            if scope_token is not None
+            else str(self.plugin_yaml.resolve().parent)
+        )
         self._env = os.environ if env is None else env
         self._version: Optional[str] = None
         self._stop: Optional[asyncio.Event] = None
@@ -647,9 +664,16 @@ class BlobsdManager:
             raise InstallError("state directory is not private") from exc
 
     async def _ensure_sidecar(self) -> None:
-        self._repair_managed_permissions()
         marker = self._read_marker()
-        ours = bool(marker) and marker.get("socket") == str(self.config.socket_path)
+        if marker and marker.get("scope") != self.scope_token:
+            await self._unavailable("state directory ownership conflict")
+            return
+        self._repair_managed_permissions()
+        ours = (
+            bool(marker)
+            and marker.get("scope") == self.scope_token
+            and marker.get("socket") == str(self.config.socket_path)
+        )
         if ours:
             adopted = await asyncio.to_thread(self._probe_managed_marker)
             if adopted is not None:
@@ -877,7 +901,9 @@ class BlobsdManager:
     async def _terminate_child(self) -> None:
         child, self._child = self._child, None
         adopted, self._adopted_pid = self._adopted_pid, None
-        owned = child is not None or adopted is not None or bool(self._read_marker())
+        marker = self._read_marker()
+        marker_owned = bool(marker) and marker.get("scope") == self.scope_token
+        owned = child is not None or adopted is not None or marker_owned
         if child is not None and child.returncode is None:
             try:
                 child.terminate()
@@ -899,7 +925,8 @@ class BlobsdManager:
             await asyncio.to_thread(_terminate_pid, adopted)
         if owned:
             self._unlink_socket()
-        self._remove_marker()
+        if marker_owned:
+            self._remove_marker()
 
     async def _stop_pump(self) -> None:
         pump, self._pump = self._pump, None
@@ -935,7 +962,11 @@ class BlobsdManager:
 
     def _probe_managed_marker(self) -> Optional[dict]:
         marker = self._read_marker()
-        if not marker or marker.get("socket") != str(self.config.socket_path):
+        if (
+            not marker
+            or marker.get("scope") != self.scope_token
+            or marker.get("socket") != str(self.config.socket_path)
+        ):
             return None
         pid = marker.get("pid")
         if not isinstance(pid, int) or not _pid_alive(pid):
@@ -954,6 +985,8 @@ class BlobsdManager:
     async def _reclaim_stale(self) -> bool:
         socket_path = Path(self.config.socket_path)
         marker = self._read_marker()
+        if marker and marker.get("scope") != self.scope_token:
+            return False
         if not marker or marker.get("socket") != str(socket_path):
             return not os.path.lexists(socket_path)
         if not os.path.lexists(socket_path):
@@ -982,6 +1015,7 @@ class BlobsdManager:
                         "started_at": time.time(),
                         "start_time": _process_start_time(pid),
                         "socket": str(socket_path),
+                        "scope": self.scope_token,
                     },
                     separators=(",", ":"),
                 ).encode("utf-8"),

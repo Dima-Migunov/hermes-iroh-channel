@@ -9,27 +9,23 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+try:
+    from . import _sibling
+except ImportError:
+    import _sibling
 
-def _is_plugin_sibling(module: Any) -> bool:
-    module_path = getattr(module, "__file__", None)
-    if module_path is None:
-        return False
-    return (
-        Path(module_path).resolve().parent
-        == Path(__file__).resolve().parent
-    )
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
+        != Path(__file__).resolve().parent
+    ):
+        raise ImportError(
+            "refusing to load _sibling from outside the plugin directory"
+        ) from None
 
 
 def register(ctx: Any) -> None:
-    try:
-        from . import gateway_adapter
-    except ImportError:
-        import gateway_adapter
-
-        if not _is_plugin_sibling(gateway_adapter):
-            raise ImportError(
-                "refusing to load gateway_adapter from outside the plugin "
-                "directory"
-            ) from None
-
+    gateway_adapter = _sibling.import_sibling(
+        "gateway_adapter", __package__, __file__
+    )
     gateway_adapter.register(ctx)

@@ -60,6 +60,14 @@ async def _register_uniffi_event_loop():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _isolated_state_layout(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_IROH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("HERMES_IROH_KEY_PATH", raising=False)
+    monkeypatch.delenv("HERMES_IROH_BLOBSD_SOCKET", raising=False)
+    yield
+
+
 @pytest.fixture
 def state_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_IROH_STATE_DIR", str(tmp_path))
@@ -73,7 +81,6 @@ def clean_env(monkeypatch):
         "HERMES_IROH_ALLOWLIST",
         "HERMES_IROH_RELAY",
         "HERMES_IROH_KEY_PATH",
-        "HERMES_IROH_STATE_DIR",
         "HERMES_IROH_TURN_TIMEOUT",
     ):
         monkeypatch.delenv(name, raising=False)

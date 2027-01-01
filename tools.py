@@ -16,6 +16,20 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    from . import _sibling
+except ImportError:
+    import _sibling
+
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
+        != Path(__file__).resolve().parent
+    ):
+        raise ImportError(
+            "refusing to load _sibling from outside the plugin directory"
+        ) from None
+
 from hermes_channel_common import results
 from hermes_channel_common.names import (
     OWNED_TOOL_NAMES,
@@ -63,10 +77,9 @@ def configure(service: Any) -> None:
 def _get_service() -> Any:
     global _service
     if _service is None:
-        try:
-            from . import gateway_adapter
-        except ImportError:
-            import gateway_adapter
+        gateway_adapter = _sibling.import_sibling(
+            "gateway_adapter", __package__, __file__
+        )
         _service = gateway_adapter.ChannelService.get()
     return _service
 
@@ -285,12 +298,10 @@ def register_serve_files(ctx: Any, service: Any, config: Any) -> bool:
     if config is None:
         return False
 
-    try:
-        from . import blobsd as iroh_blobsd
-        from . import blobsd_manager
-    except ImportError:
-        import blobsd as iroh_blobsd
-        import blobsd_manager
+    iroh_blobsd = _sibling.import_sibling("blobsd", __package__, __file__)
+    blobsd_manager = _sibling.import_sibling(
+        "blobsd_manager", __package__, __file__
+    )
 
     if not blobsd_manager.platform_supported():
         return False

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -84,7 +85,17 @@ def write_plugin_yaml(tmp_path: Path) -> Path:
     return path
 
 
-def make_manager(tmp_path, root, socket_path, binary, *, allowlist=None):
+def make_manager(
+    tmp_path,
+    root,
+    socket_path,
+    binary,
+    *,
+    allowlist=None,
+    scope_token=None,
+    state_dir=None,
+    plugin_yaml=None,
+):
     config = blobsd.BlobsdConfig(files_dir=root, socket_path=socket_path)
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -93,10 +104,11 @@ def make_manager(tmp_path, root, socket_path, binary, *, allowlist=None):
     }
     return blobsd_manager.BlobsdManager(
         config,
-        state_dir=tmp_path / "state",
+        state_dir=state_dir or (tmp_path / "state"),
         allowlist=allowlist or FakeAllowlist(True, tmp_path / "allowlist.json"),
         allowlist_path=tmp_path / "allowlist.json",
-        plugin_yaml=write_plugin_yaml(tmp_path),
+        plugin_yaml=plugin_yaml or write_plugin_yaml(tmp_path),
+        scope_token=scope_token,
         env=env,
     )
 
@@ -600,9 +612,136 @@ async def test_adopts_surviving_managed_child(tmp_path):
     await wait_for(lambda: second.is_ready(), timeout=10)
     assert second._adopted_pid == pid
     assert second._child is None
+    marker = tmp_path / "state" / "blobsd" / "blobsd.managed.json"
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    assert payload["scope"] == str(tmp_path.resolve())
+    assert payload["socket"] == str(socket_path)
 
     await second.stop()
     await first.stop()
+
+
+@pytest.mark.asyncio
+async def test_foreign_scope_marker_fails_closed_without_touching_sidecar(
+    tmp_path,
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    socket_path = tmp_path / "state" / "blobsd.sock"
+    binary = write_fake_binary(tmp_path)
+    first = make_manager(
+        tmp_path, root, socket_path, binary, scope_token="profile-a"
+    )
+    intruder = make_manager(
+        tmp_path, root, socket_path, binary, scope_token="profile-b"
+    )
+    marker = tmp_path / "state" / "blobsd" / "blobsd.managed.json"
+    try:
+        await first.start()
+        await wait_for(lambda: first.is_ready(), timeout=15)
+        original_marker = marker.read_text(encoding="utf-8")
+        original_pid = first._child.pid
+
+        await intruder.start()
+        await wait_for(
+            lambda: "ownership conflict" in intruder.describe(), timeout=5
+        )
+
+        assert intruder._child is None
+        assert intruder._adopted_pid is None
+        assert first.is_ready()
+        assert first._child.pid == original_pid
+        assert _ping_ok(socket_path)
+        assert marker.read_text(encoding="utf-8") == original_marker
+
+        await intruder.stop()
+        assert first.is_ready()
+        assert first._child.pid == original_pid
+        assert _ping_ok(socket_path)
+        assert marker.read_text(encoding="utf-8") == original_marker
+    finally:
+        await intruder.stop()
+        await first.stop()
+
+
+@pytest.mark.asyncio
+async def test_cross_profile_sidecars_are_isolated(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    binary = write_fake_binary(tmp_path)
+    profile_a = tmp_path / "profiles" / "a"
+    profile_b = tmp_path / "profiles" / "b"
+    profile_a.mkdir(parents=True)
+    profile_b.mkdir(parents=True)
+    manager_a = make_manager(
+        tmp_path,
+        root,
+        tmp_path / "state-a" / "blobsd.sock",
+        binary,
+        state_dir=tmp_path / "state-a",
+        plugin_yaml=write_plugin_yaml(profile_a),
+    )
+    manager_b = make_manager(
+        tmp_path,
+        root,
+        tmp_path / "state-b" / "blobsd.sock",
+        binary,
+        state_dir=tmp_path / "state-b",
+        plugin_yaml=write_plugin_yaml(profile_b),
+    )
+    try:
+        await manager_a.start()
+        await manager_b.start()
+        await wait_for(
+            lambda: manager_a.is_ready() and manager_b.is_ready(), timeout=15
+        )
+        pid_a = manager_a._child.pid
+        pid_b = manager_b._child.pid
+        assert pid_a != pid_b
+        assert manager_a.scope_token != manager_b.scope_token
+        marker_a = tmp_path / "state-a" / "blobsd" / "blobsd.managed.json"
+        marker_b = tmp_path / "state-b" / "blobsd" / "blobsd.managed.json"
+        assert json.loads(marker_a.read_text())["scope"] == str(profile_a.resolve())
+        assert json.loads(marker_b.read_text())["scope"] == str(profile_b.resolve())
+
+        await manager_a.stop()
+        assert manager_b.is_ready()
+        assert manager_b._child.pid == pid_b
+        assert Path(manager_b.config.socket_path).exists()
+        assert marker_b.exists()
+        assert not marker_a.exists()
+    finally:
+        await manager_a.stop()
+        await manager_b.stop()
+
+
+@pytest.mark.asyncio
+async def test_stale_child_and_socket_are_replaced(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    socket_path = tmp_path / "s.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(socket_path))
+    server.listen()
+    server.close()
+    binary = write_fake_binary(tmp_path)
+    manager = make_manager(tmp_path, root, socket_path, binary)
+    manager._write_marker(999999, socket_path)
+    try:
+        await manager.start()
+        await wait_for(lambda: manager.is_ready(), timeout=15)
+        await wait_for(
+            lambda: manager._child is not None
+            and manager._child.pid != 999999,
+            timeout=15,
+        )
+        marker = tmp_path / "state" / "blobsd" / "blobsd.managed.json"
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        assert payload["pid"] != 999999
+        assert payload["scope"] == str(tmp_path.resolve())
+        assert _ping_ok(socket_path)
+    finally:
+        await manager.stop()
 
 
 def write_fake_binary(directory: Path, *, touched: Path | None = None) -> Path:

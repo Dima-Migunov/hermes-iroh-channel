@@ -29,18 +29,20 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
-    from . import transport
+    from . import _sibling
 except ImportError:
-    import transport
+    import _sibling
 
-    _transport_path = getattr(transport, "__file__", None)
-    if _transport_path is None or (
-        Path(_transport_path).resolve().parent
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
         != Path(__file__).resolve().parent
     ):
         raise ImportError(
-            "refusing to load transport from outside the plugin directory"
+            "refusing to load _sibling from outside the plugin directory"
         ) from None
+
+transport = _sibling.import_sibling("transport", __package__, __file__)
 
 from hermes_channel_common.adapter import (
     ChannelCore,
@@ -141,10 +143,7 @@ def _platform_hint(
         hint = PLATFORM_HINT
     if not ui_available:
         return hint
-    try:
-        from . import tools as iroh_tools
-    except ImportError:
-        import tools as iroh_tools
+    iroh_tools = _sibling.import_sibling("tools", __package__, __file__)
     guidance = iroh_tools.ui_guidance()
     if not guidance:
         return hint
@@ -531,6 +530,7 @@ class ChannelService:
         async with self._lifecycle_lock:
             if self.server is not None and self.server.running:
                 return self.server
+            transport.ensure_state_layout()
             transport.repair_state_permissions(
                 key_path=self.key_store.path,
                 allowlist_path=self.allowlist.path,
@@ -762,6 +762,7 @@ class ChannelService:
             self.router.release(session.chat_id)
 
     def node_id(self) -> str:
+        transport.ensure_state_layout()
         return self.key_store.node_id()
 
     def blobs_out_available(self) -> bool:
@@ -790,10 +791,7 @@ class ChannelService:
             info = getattr(manager, "_info", {})
         if not isinstance(info, Mapping):
             return None
-        try:
-            from . import blobsd as iroh_blobsd
-        except ImportError:
-            import blobsd as iroh_blobsd
+        iroh_blobsd = _sibling.import_sibling("blobsd", __package__, __file__)
         if info.get("alpn") != iroh_blobsd.BLOBS_ALPN_EXPECTED:
             return None
         node_id = info.get("node_id")
@@ -822,10 +820,7 @@ class ChannelService:
         timeout: float,
         inbox: Optional[str] = None,
     ) -> bytes:
-        try:
-            from . import blobsd as iroh_blobsd
-        except ImportError:
-            import blobsd as iroh_blobsd
+        iroh_blobsd = _sibling.import_sibling("blobsd", __package__, __file__)
         if self.blobsd_config is None:
             raise iroh_blobsd.BlobsdReceiveError("fetch_failed")
         if not isinstance(inbox, str) or not inbox:
@@ -877,6 +872,7 @@ def _endpoint_hint(*, node_id_missing: bool) -> str:
 
 
 def format_info(service: ChannelService) -> str:
+    transport.ensure_state_layout()
     running = service.server is not None and service.server.running
     try:
         node_id: Optional[str] = service.node_id()
@@ -924,6 +920,10 @@ async def _change_allowlist(
     change: Callable[[str], Any],
 ) -> tuple[Optional[str], str]:
     """Normalize one node id and apply ``change``; returns (id, error line)."""
+    try:
+        transport.ensure_state_layout()
+    except Exception as exc:
+        return None, f"state layout error: {exc}"
     parts = (args or "").split()
     if len(parts) != 1:
         return None, usage
@@ -1449,6 +1449,7 @@ def build_adapter_class(
 
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
+    transport.ensure_state_layout()
     if not transport.iroh_available():
         logger.warning(
             "iroh SDK is not importable; the iroh platform stays unavailable "
@@ -1466,20 +1467,7 @@ def register(ctx: Any) -> None:
 
 def _load_tools() -> Any:
     """Import the sibling ``tools`` module, never one shadowing it."""
-    try:
-        from . import tools as iroh_tools
-    except ImportError:
-        import tools as iroh_tools
-
-        _tools_path = getattr(iroh_tools, "__file__", None)
-        if _tools_path is None or (
-            Path(_tools_path).resolve().parent
-            != Path(__file__).resolve().parent
-        ):
-            raise ImportError(
-                "refusing to load tools from outside the plugin directory"
-            ) from None
-    return iroh_tools
+    return _sibling.import_sibling("tools", __package__, __file__)
 
 
 def _register_tools(ctx: Any, service: ChannelService) -> bool:
@@ -1491,10 +1479,7 @@ def _register_tools(ctx: Any, service: ChannelService) -> bool:
 
 def _register_blobsd(ctx: Any, service: ChannelService) -> bool:
     """Resolve the sidecar config (optional, fail-closed) and register the tool."""
-    try:
-        from . import blobsd as iroh_blobsd
-    except ImportError:
-        import blobsd as iroh_blobsd
+    iroh_blobsd = _sibling.import_sibling("blobsd", __package__, __file__)
     blobsd_config = iroh_blobsd.resolve_config(
         os.environ,
         transport.default_state_dir(),
@@ -1503,10 +1488,9 @@ def _register_blobsd(ctx: Any, service: ChannelService) -> bool:
     )
     service.blobsd_config = blobsd_config
     if blobsd_config is not None:
-        try:
-            from . import blobsd_manager
-        except ImportError:
-            import blobsd_manager
+        blobsd_manager = _sibling.import_sibling(
+            "blobsd_manager", __package__, __file__
+        )
         factory = service.blobsd_manager_factory or blobsd_manager.BlobsdManager
         service.blobsd_manager = factory(
             blobsd_config,

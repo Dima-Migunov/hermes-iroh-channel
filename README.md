@@ -226,12 +226,24 @@ hermes plugins update iroh-channel
 hermes gateway restart
 ```
 
-Resolution of the plugin's dependencies also picks up the current
-`hermes-channel-common` default-branch commit, so there is no separate shared
-plugin to update.
+Mutable state (node key, allowlist, managed `blobsd` tree, control socket, and
+ownership marker) lives outside the plugin checkout in the external state
+directory, so standard updates need no gateway stop, socket deletion, `chmod`,
+or state environment variables. Resolution of the plugin's dependencies also
+picks up the current `hermes-channel-common` default-branch commit, so there is
+no separate shared plugin to update. The declared
+`hermes-channel-common>=0.5` requirement string stays unchanged, so an update
+does not add a new dependency-consent prompt. If Hermes does not hot-activate
+the new Python code automatically, a normal gateway restart loads it. Startup
+checks that the loaded shared library provides the external-state helpers and
+reports a clear diagnostic naming `hermes-channel-common` if an old copy is
+still loaded.
 
-If outbound file serving is configured (`files_dir` set, so the plugin supervises
-`blobsd`), stop the gateway before replacing the plugin directory:
+One-time legacy 5.9.x upgrade: the old release still keeps its live
+`blobsd.sock` in the plugin directory, so the single update from 5.9.x can
+still fail with `No such device or address` while a legacy sidecar runs. Stop
+the gateway once before that first update (remove a leftover stale socket in
+the plugin directory only if one remains):
 
 ```bash
 hermes gateway stop
@@ -239,38 +251,38 @@ hermes plugins update iroh-channel
 hermes gateway start
 ```
 
-Stopping the gateway first is required because the installer replaces the plugin
-directory while a running managed sidecar owns `blobsd.sock` there, so the
-replace fails with `No such device or address`.
-
-The plugin repairs owner-only permissions on its owned state paths (plugin state
-directory, node key, allowlist, and managed `blobsd` directory, binary, key,
-store, inbox, and logs) at startup, so a fresh checkout's permissive modes no
-longer require manual `chmod`. Symlinks and paths owned by another user remain
-fail-closed.
+The new version automatically migrates legacy `node.key`, `allowlist.json`,
+and `blobsd/` state on its first start. After that, updates work with the
+gateway running without stop/chmod/socket/environment steps.
 
 A pinned install (`pinned@<sha>`) is not moved by `plugins update`; install the
-desired commit explicitly with the gateway stopped:
+desired commit explicitly:
 
 ```bash
-hermes gateway stop
 hermes plugins install Dima-Migunov/hermes-iroh-channel --ref <sha> --force --yes-deps --enable
-hermes gateway start
+hermes gateway restart
 ```
 
-After either path, confirm the managed sidecar is healthy:
+After either path, confirm the managed sidecar is healthy (paths shown for the
+default profile; profile installs use their own state directory):
 
 ```bash
-pgrep -af blobsd/bin/blobsd
-ls -l ~/.hermes/plugins/iroh-channel/blobsd.sock
-tail -3 ~/.hermes/plugins/iroh-channel/blobsd/blobsd.log
+pgrep -af plugin-state/iroh-channel/blobsd/bin/blobsd
+ls -l ~/.hermes/plugin-state/iroh-channel/blobsd.sock
+tail -3 ~/.hermes/plugin-state/iroh-channel/blobsd/blobsd.log
 ```
 
 ## Configuration
 
-State lives in the plugin directory itself, so nothing has to be configured: the
-plugin works wherever Hermes installed it, in whichever profile and `HERMES_HOME`.
-These are the settings the manifest declares, all optional:
+State lives outside the plugin checkout in a profile-scoped directory resolved
+without Hermes imports. For an installed plugin at `<home>/plugins/iroh-channel`
+the default is `<home>/plugin-state/iroh-channel`; a profile install at
+`<home>/profiles/<profile>/plugins/iroh-channel` resolves to
+`<home>/profiles/<profile>/plugin-state/iroh-channel`, so profiles never share
+keys, allowlists, sockets, or sidecars by default. A non-standard checkout
+falls back to `<HERMES_HOME or ~/.hermes>/plugin-state/<plugin-name>`. No
+configuration is needed for the normal flow. These are the settings the
+manifest declares, all optional:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -288,37 +300,56 @@ instead of silently falling back to the default.
 
 ### State directory and key file
 
-The node secret is a raw 32-byte Ed25519 key stored next to `plugin.yaml` in the
-installed plugin directory. It is not a manifest setting. For advanced setups two
-path overrides exist: `HERMES_IROH_STATE_DIR` moves the directory, and
-`HERMES_IROH_KEY_PATH` moves only the key file.
+Mutable state — `node.key`, `allowlist.json`, the managed `blobsd/` tree
+(including `files.key`, `blobsd.trust`, store, binary, and logs),
+`blobsd.sock`, and the private ownership marker `.hermes-state-owner.json` —
+lives in the external state directory, never in the installed plugin checkout.
+The node secret is a raw 32-byte Ed25519 key stored as
+`<state_dir>/node.key`; it is created on first start and never regenerated, so
+the node id is stable across restarts, updates, and reinstalls.
 
-- The file is created on first start and is never regenerated, so the node id is
-  stable across restarts.
-- It is written atomically: a temporary sibling is `fsync`ed, `chmod 0600`, then
-  renamed into place.
-- A newly created parent directory is `chmod 0700`.
+- Startup claims the state directory for the resolved plugin/profile scope
+  before reading, migrating, or writing state. The owner marker contains only a
+  version and scope token (never key material) and is mode `0600`. A directory
+  already owned by another scope — for example a shared
+  `HERMES_IROH_STATE_DIR` between two profiles — fails closed with an ownership
+  diagnostic without reading or changing the owner's key, allowlist, state, or
+  sidecar. Symlinked, foreign-owned, unreadable, or malformed markers also fail
+  closed.
+- Optional path overrides: `HERMES_IROH_STATE_DIR` moves the state directory,
+  `HERMES_IROH_KEY_PATH` moves only the key file, and
+  `HERMES_IROH_BLOBSD_SOCKET` (or the `blobsd_socket` config key) moves the
+  control socket. Any override resolving inside the plugin directory is
+  rejected with a diagnostic naming the setting and path. Setting an explicit
+  override disables automatic legacy plugin-local migration.
+- Startup automatically tightens owned permissive state paths to owner-only
+  modes (`0700` directories, `0600` regular files, `0700` executables) without
+  manual `chmod`: state directory, key, allowlist, managed `blobsd/` tree, and
+  keys/stores/logs. Symlinked, foreign-owned, or unrepairable paths still fail
+  closed with a path-naming diagnostic that exposes no key bytes.
 - The key file must be a regular file owned by the current user with no group or
-  other permission bits (`0600` or stricter). Symlinks and `0644`/`0660` keys are
-  refused, and the file is never modified or regenerated. Fix the mode with
-  `chmod 600 node.key` and restart.
-- The state directory must be owned by the current user and must not be group- or
-  world-writable. Writes fail with the path and the required ownership/mode. The
-  plugin directory in a checkout is often group-writable, so local runs should set
-  `HERMES_IROH_STATE_DIR` to a private directory (`chmod 700`).
-- `blobsd` also requires its control-socket parent to be private: it creates a
-  missing directory with mode `0700`, but refuses an existing group- or
-  world-writable directory and never changes its permissions. Fix it with
-  `chmod 700 <directory>` or point `HERMES_IROH_STATE_DIR` at a private directory.
-- If the file exists but is not a valid 32-byte key, startup fails and reports
-  the path and the reason. The plugin never overwrites a malformed key and never
-  silently changes its identity.
-
-Hermes `plugins update` preserves untracked files, so the key survives an update.
-`plugins remove` deletes the plugin directory, which takes the key with it: the
-reinstalled plugin generates a new node id and every client must be authorized
-again. Set `HERMES_IROH_STATE_DIR` to a directory outside the plugin when the
-identity must outlive a reinstall.
+  other permission bits (`0600` or stricter). It is written atomically: a
+  temporary sibling is `fsync`ed, `chmod 0600`, then renamed into place. A
+  malformed key is never overwritten; startup fails naming the path and reason
+  instead of silently changing identity.
+- `blobsd` requires its control-socket parent to be private: it creates a
+  missing directory with mode `0700` and refuses an existing group- or
+  world-writable directory without changing it. Point
+  `HERMES_IROH_BLOBSD_SOCKET` at a private directory or fix its mode.
+- On first start after upgrading from a legacy plugin-local layout (only when
+  no explicit state/key/socket override is set), startup validates and stops
+  any marker-verified legacy managed `blobsd` child, removes an owned legacy
+  `blobsd.sock`, migrates `node.key`, `allowlist.json`, and the `blobsd/` tree
+  through the shared helper, and repairs permissions. Existing external entries
+  win, symlinks/foreign/non-regular runtime entries are skipped, and the
+  operation is idempotent; a malformed or mismatched legacy marker fails closed.
+- `hermes plugins remove` deletes only the plugin checkout: external state stays
+  owner-only and is reused on reinstall. Delete it explicitly per profile to
+  reset identity and data, for example
+  `rm -rf ~/.hermes/plugin-state/iroh-channel` (or
+  `~/.hermes/profiles/<profile>/plugin-state/iroh-channel`); other profiles'
+  state is untouched. If the plugin is disabled, Hermes loads no code: enable
+  or load it once to migrate before deleting or updating a disabled legacy copy.
 
 ### Relay configuration
 
@@ -346,7 +377,7 @@ query strings, and fragments are omitted.
 The effective allowlist is the **union** of the persisted file and the
 environment variable, normalized by trimming whitespace and lowercasing.
 
-File schema (`$HERMES_IROH_STATE_DIR/allowlist.json`):
+File schema (`<state_dir>/allowlist.json`):
 
 ```json
 {"allowed_node_ids": ["3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"]}
@@ -1313,7 +1344,7 @@ alpn: iroh-channel/3
 relay: default
 allowlist entries: 2
 files: ready (managed, version 0.1.0, alpn /iroh-bytes/4)
-state dir: /home/you/.hermes/plugins/iroh-channel
+state dir: /home/you/.hermes/plugin-state/iroh-channel
 ```
 
 When the endpoint is not running, `ticket` is `unavailable` and one `hint:`
@@ -1390,9 +1421,11 @@ Set `files_dir` (a readable directory) and restart the gateway. On Linux and
 macOS the plugin manages the rest: when no sidecar answers on `blobsd_socket`,
 it downloads the `blobsd` asset for the host from the plugin's own
 `v<version>` GitHub Release, verifies it against `SHA256SUMS.txt`, installs it
-owner-only under the plugin state directory, starts it, pins its node id in
-`blobsd.trust`, and restarts it if it crashes. A healthy external sidecar is
-used untouched. Windows servers fail closed.
+owner-only in the external state directory's `blobsd/` tree
+(`blobsd/bin/blobsd`, version marker, `files.key`, `blobsd.trust`, store, and
+logs), starts it, pins its node id in `blobsd.trust`, and restarts it if it
+crashes. A healthy external sidecar is used untouched. Windows servers fail
+closed.
 
 When the sidecar is ready on the expected blobs ALPN, the same readiness probe
 advertises `blobs-in` and `blobs_node_id` for inbound blob attachments. The
@@ -1438,7 +1471,21 @@ Config keys (platform `gateway.platforms.iroh.*`, or env
 `HERMES_IROH_FILES_DIR` / `HERMES_IROH_BLOBSD_SOCKET`):
 `files_dir` (required for serving; `iroh_serve_files` only reads it, but the
 managed-files feature can also create, overwrite, and delete files under it),
-`blobsd_socket` (default `~/.hermes/plugins/iroh-channel/blobsd.sock`).
+`blobsd_socket` (default `<state_dir>/blobsd.sock`, never inside the plugin
+checkout; an override resolving inside the plugin directory is rejected).
+
+Multiple profiles may configure the same `files_dir`. Sharing that root shares
+only the served files under it: each profile keeps its own state directory,
+node key, allowlist, socket, and managed sidecar. Concurrent managed-files
+mutations (uploads, directory creation, deletion) across profiles sharing one
+root are serialized through the shared library's per-user runtime locks outside
+the served root; upload commits fail with `conflict` if the target changed
+since the upload began, competing uploads to the same new path yield one
+success and one `conflict`, and `.hermes-upload-*` temporary names are hidden
+from listings and refused for direct access. No profile state, lock, or
+ownership marker is written inside `files_dir`. The supported coordination
+scope is same-user profiles; cross-user shared roots are unsupported unless
+the users coordinate through matching lock-directory permissions.
 
 - **Managed mode (default).** Only `files_dir` is required. The sidecar binary
   comes from the matching plugin release; a download failure retries five times
@@ -1530,7 +1577,7 @@ plugin versions and state that ALPN `iroh-channel/3` rejects unpaired peers.
 Rollback means downgrading both sides; there is no mixed-version mode and no
 data migration.
 
-**Matching release pair:** `iroh-channel` **5.9.2** (this plugin) with
+**Matching release pair:** `iroh-channel` **5.10.0** (this plugin) with
 [`hermes-iroh-app`](https://github.com/Dima-Migunov/hermes-iroh-app)
 **0.25.0**. Protocol 4, ALPN `iroh-channel/3`, `blobs-in` inbound blob
 attachments, and the generated UI contract (`ui_contract/manifest.json`,

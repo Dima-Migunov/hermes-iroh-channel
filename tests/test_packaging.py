@@ -76,7 +76,7 @@ def test_state_dir_is_not_declared_because_default_needs_no_config():
 
 
 def test_default_state_dir_follows_the_installed_plugin(monkeypatch):
-    """No configuration needed: state lands next to the plugin's own files."""
+    """No configuration needed: state lands outside the plugin checkout."""
     monkeypatch.delenv("HERMES_IROH_STATE_DIR", raising=False)
     monkeypatch.delenv("HERMES_IROH_KEY_PATH", raising=False)
     monkeypatch.setenv("HERMES_HOME", "/nonexistent/hermes-home")
@@ -84,10 +84,12 @@ def test_default_state_dir_follows_the_installed_plugin(monkeypatch):
     import transport
 
     plugin_dir = ROOT.resolve()
+    state_dir = Path("/nonexistent/hermes-home") / "plugin-state" / plugin_dir.name
 
-    assert transport.default_state_dir() == plugin_dir
-    assert transport.default_key_path() == plugin_dir / "node.key"
-    assert transport.default_allowlist_path() == plugin_dir / "allowlist.json"
+    assert transport.default_state_dir() == state_dir
+    assert not state_dir.is_relative_to(plugin_dir)
+    assert transport.default_key_path() == state_dir / "node.key"
+    assert transport.default_allowlist_path() == state_dir / "allowlist.json"
 
 
 def test_declared_env_vars_are_read_by_transport():

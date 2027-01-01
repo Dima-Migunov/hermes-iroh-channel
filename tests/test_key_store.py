@@ -214,13 +214,18 @@ def test_key_path_override_wins(tmp_path, monkeypatch):
     assert transport.default_key_path() == override
 
 
-def test_default_state_dir_is_the_plugin_directory(monkeypatch):
+def test_default_state_dir_is_outside_the_plugin_directory(
+    tmp_path, monkeypatch
+):
     monkeypatch.delenv("HERMES_IROH_STATE_DIR", raising=False)
+    monkeypatch.delenv("HERMES_IROH_KEY_PATH", raising=False)
+    hermes_home = tmp_path / "hermes-home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    plugin_dir = Path(transport.__file__).resolve().parent
 
-    assert transport.default_state_dir() == Path(transport.__file__).resolve().parent
-    assert transport.default_key_path() == (
-        Path(transport.__file__).resolve().parent / "node.key"
-    )
-    assert transport.default_allowlist_path() == (
-        Path(transport.__file__).resolve().parent / "allowlist.json"
-    )
+    state_dir = transport.default_state_dir()
+
+    assert state_dir == hermes_home / "plugin-state" / plugin_dir.name
+    assert not state_dir.is_relative_to(plugin_dir)
+    assert transport.default_key_path() == state_dir / "node.key"
+    assert transport.default_allowlist_path() == state_dir / "allowlist.json"

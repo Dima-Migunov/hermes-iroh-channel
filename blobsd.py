@@ -23,9 +23,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 from hermes_channel_common import preview as _preview
+from hermes_channel_common.state import plugin_state_dir
 
 # iroh-blobs ALPN this plugin expects the sidecar to serve (`/iroh-bytes/4`).
 BLOBS_ALPN_EXPECTED = "/iroh-bytes/4"
+PLUGIN_DIR = Path(__file__).resolve().parent
 
 SERVE_FILES_TOOL = "serve_files"
 SERVE_FILES_MAX_PATHS = 10
@@ -68,6 +70,22 @@ class BlobsdError(Exception):
     """Sidecar control-channel or configuration error (no secrets in message)."""
 
 
+def _reject_socket_inside_plugin(setting: str, path: Path) -> Path:
+    expanded = path.expanduser()
+    resolved = expanded.resolve(strict=False)
+    plugin = PLUGIN_DIR.resolve(strict=False)
+    try:
+        inside = resolved == plugin or resolved.is_relative_to(plugin)
+    except ValueError:
+        inside = False
+    if inside:
+        raise BlobsdError(
+            f"{setting}={expanded} resolves inside the plugin directory "
+            f"({plugin}); set it to a location outside the plugin checkout"
+        )
+    return expanded
+
+
 class BlobsdReceiveError(BlobsdError):
     """Inbound receive failure carrying a stable code (never a ticket)."""
 
@@ -83,7 +101,11 @@ class BlobsdConfig:
 
 
 def default_socket_path(state_dir: Optional[Path] = None) -> Path:
-    base = state_dir if state_dir is not None else Path.home() / ".hermes" / "plugins" / "iroh-channel"
+    base = (
+        Path(state_dir)
+        if state_dir is not None
+        else plugin_state_dir(PLUGIN_DIR, env_var="HERMES_IROH_STATE_DIR")
+    )
     return base / DEFAULT_BLOBSD_SOCKET_NAME
 
 
@@ -103,8 +125,29 @@ def resolve_config(
     root = (files_dir or environ.get(FILES_DIR_ENV) or environ.get("files_dir") or "").strip()
     if not root:
         return None
-    socket_raw = (blobsd_socket or environ.get(BLOBSD_SOCKET_ENV) or environ.get("blobsd_socket") or "").strip()
-    socket_path = Path(socket_raw).expanduser() if socket_raw else default_socket_path(state_dir)
+    setting = "blobsd_socket"
+    socket_raw = (blobsd_socket or "").strip()
+    if not socket_raw:
+        setting = BLOBSD_SOCKET_ENV
+        socket_raw = (environ.get(BLOBSD_SOCKET_ENV) or "").strip()
+    if not socket_raw:
+        setting = "blobsd_socket"
+        socket_raw = (environ.get("blobsd_socket") or "").strip()
+    if socket_raw:
+        socket_path = _reject_socket_inside_plugin(
+            setting, Path(socket_raw).expanduser()
+        )
+    else:
+        if state_dir is None:
+            state_dir = plugin_state_dir(
+                PLUGIN_DIR,
+                env_var="HERMES_IROH_STATE_DIR",
+                environ=environ,
+            )
+        socket_path = (
+            _reject_socket_inside_plugin("HERMES_IROH_STATE_DIR", Path(state_dir))
+            / DEFAULT_BLOBSD_SOCKET_NAME
+        )
     return BlobsdConfig(files_dir=Path(root).expanduser(), socket_path=socket_path)
 
 

@@ -16,8 +16,10 @@ import logging
 import math
 import os
 import re
+import signal
 import stat
 import tempfile
+import threading
 import time
 import unicodedata
 from collections import deque
@@ -27,7 +29,21 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
+from hermes_channel_common import state as _shared_state
 from hermes_channel_common.state import PrivateStateError, ensure_private_path
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+_STATE_OVERRIDE_ENV = "HERMES_IROH_STATE_DIR"
+_KEY_OVERRIDE_ENV = "HERMES_IROH_KEY_PATH"
+_SOCKET_OVERRIDE_ENV = "HERMES_IROH_BLOBSD_SOCKET"
+_LEGACY_ENTRIES = ("node.key", "allowlist.json", "blobsd")
+_LEGACY_MARKER = "blobsd.managed.json"
+_REQUIRED_SHARED_HELPERS = (
+    "plugin_state_dir",
+    "claim_plugin_state",
+    "migrate_legacy_state",
+)
+_layout_lock = threading.Lock()
 
 logger = logging.getLogger(__name__)
 
@@ -235,17 +251,64 @@ def iroh_available() -> bool:
     return True
 
 
+def _plugin_directory() -> Path:
+    return Path(PLUGIN_DIR).expanduser().resolve(strict=False)
+
+
+def _shared_state_helpers():
+    missing = [
+        name
+        for name in _REQUIRED_SHARED_HELPERS
+        if not callable(getattr(_shared_state, name, None))
+    ]
+    if missing:
+        raise TransportError(
+            "hermes-channel-common is missing external state helpers "
+            f"({', '.join(missing)}); update the shared dependency "
+            "(floating git source) and restart the gateway"
+        )
+    return _shared_state
+
+
+def _reject_inside_plugin(setting: str, path: Path) -> Path:
+    expanded = path.expanduser()
+    try:
+        resolved = expanded.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise TransportError(
+            f"{setting} path cannot be resolved ({type(exc).__name__})"
+        ) from None
+    plugin = _plugin_directory()
+    try:
+        inside = resolved == plugin or resolved.is_relative_to(plugin)
+    except ValueError:
+        inside = False
+    if inside:
+        raise TransportError(
+            f"{setting}={expanded} resolves inside the plugin directory "
+            f"({plugin}); set it to a private location outside the plugin "
+            "checkout"
+        )
+    return expanded
+
+
 def default_state_dir() -> Path:
-    override = os.environ.get("HERMES_IROH_STATE_DIR", "").strip()
+    shared = _shared_state_helpers()
+    override = os.environ.get(_STATE_OVERRIDE_ENV, "").strip()
+    path = shared.plugin_state_dir(
+        PLUGIN_DIR, env_var=_STATE_OVERRIDE_ENV
+    )
     if override:
-        return Path(override).expanduser()
-    return Path(__file__).resolve().parent
+        return _reject_inside_plugin(_STATE_OVERRIDE_ENV, path)
+    return path
 
 
 def default_key_path() -> Path:
-    override = os.environ.get("HERMES_IROH_KEY_PATH", "").strip()
+    override = os.environ.get(_KEY_OVERRIDE_ENV, "").strip()
     if override:
-        return Path(override).expanduser()
+        return _reject_inside_plugin(
+            _KEY_OVERRIDE_ENV, Path(override).expanduser()
+        )
     return default_state_dir() / "node.key"
 
 
@@ -287,6 +350,195 @@ def repair_state_permissions(
         "blobsd.managed.json",
     ):
         ensure_private_path(managed / name)
+
+
+def _legacy_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _legacy_process_start_time(pid: int) -> Optional[int]:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        fields = raw.rsplit(")", 1)[1].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _terminate_legacy_pid(pid: int, timeout: float = 5.0) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _legacy_pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _unlink_owned_legacy_socket(path: Path) -> None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransportError(
+            f"{path}: cannot inspect legacy socket ({type(exc).__name__})"
+        ) from None
+    if not stat.S_ISSOCK(info.st_mode):
+        return
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransportError(
+            f"{path}: cannot remove legacy socket ({type(exc).__name__})"
+        ) from None
+
+
+def _stop_legacy_blobsd(legacy_dir: Path) -> None:
+    marker_path = legacy_dir / "blobsd" / _LEGACY_MARKER
+    legacy_socket = legacy_dir / "blobsd.sock"
+    if marker_path.is_symlink():
+        raise TransportError(
+            f"{marker_path}: legacy blobsd marker is a symbolic link"
+        )
+    try:
+        raw = marker_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        _unlink_owned_legacy_socket(legacy_socket)
+        return
+    except OSError as exc:
+        raise TransportError(
+            f"{marker_path}: cannot read legacy blobsd marker "
+            f"({type(exc).__name__})"
+        ) from None
+    try:
+        marker = json.loads(raw)
+    except ValueError:
+        raise TransportError(
+            f"{marker_path}: legacy blobsd marker is malformed; stop the "
+            "legacy sidecar and remove the marker before starting"
+        ) from None
+    if not isinstance(marker, dict):
+        raise TransportError(
+            f"{marker_path}: legacy blobsd marker is malformed; stop the "
+            "legacy sidecar and remove the marker before starting"
+        )
+    if marker.get("socket") != str(legacy_socket):
+        raise TransportError(
+            f"{marker_path}: legacy blobsd marker socket does not match "
+            f"{legacy_socket}; stop the legacy sidecar and remove the marker "
+            "before starting"
+        )
+    pid = marker.get("pid")
+    started = marker.get("start_time")
+    if (
+        isinstance(pid, int)
+        and _legacy_pid_alive(pid)
+        and isinstance(started, int)
+        and _legacy_process_start_time(pid) == started
+    ):
+        _terminate_legacy_pid(pid)
+    try:
+        marker_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise TransportError(
+            f"{marker_path}: cannot remove legacy blobsd marker "
+            f"({type(exc).__name__})"
+        ) from None
+    _unlink_owned_legacy_socket(legacy_socket)
+
+
+def _check_override_owner(path: Path, scope: str) -> None:
+    marker = path.parent / getattr(
+        _shared_state, "STATE_OWNER_MARKER", ".hermes-state-owner.json"
+    )
+    try:
+        os.lstat(marker)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PrivateStateError(
+            f"{marker}: cannot inspect state ownership marker "
+            f"({type(exc).__name__})"
+        ) from None
+    _shared_state.claim_plugin_state(path.parent, scope)
+
+
+def ensure_state_layout() -> None:
+    """Claim, migrate, and repair the external plugin state layout."""
+    with _layout_lock:
+        shared = _shared_state_helpers()
+        state_dir = default_state_dir()
+        key_path = default_key_path()
+        allowlist_path = default_allowlist_path()
+        socket_override = os.environ.get(_SOCKET_OVERRIDE_ENV, "").strip()
+        socket_path = None
+        if socket_override:
+            socket_path = _reject_inside_plugin(
+                _SOCKET_OVERRIDE_ENV, Path(socket_override).expanduser()
+            )
+        scope = str(_plugin_directory())
+        try:
+            shared.claim_plugin_state(state_dir, scope)
+            if key_path.parent.resolve(strict=False) != state_dir.resolve(
+                strict=False
+            ):
+                _check_override_owner(key_path, scope)
+            if socket_path is not None:
+                _check_override_owner(socket_path, scope)
+        except PrivateStateError as exc:
+            raise TransportError(
+                f"state directory ownership check failed: {exc}"
+            ) from exc
+        overridden = any(
+            os.environ.get(name, "").strip()
+            for name in (
+                _STATE_OVERRIDE_ENV,
+                _KEY_OVERRIDE_ENV,
+                _SOCKET_OVERRIDE_ENV,
+            )
+        )
+        legacy_dir = Path(PLUGIN_DIR)
+        if not overridden and state_dir.resolve(
+            strict=False
+        ) != legacy_dir.resolve(strict=False):
+            _stop_legacy_blobsd(legacy_dir)
+            try:
+                shared.migrate_legacy_state(
+                    legacy_dir, state_dir, _LEGACY_ENTRIES
+                )
+            except (PrivateStateError, OSError) as exc:
+                raise TransportError(
+                    f"legacy state migration failed: {exc}"
+                ) from exc
+        try:
+            repair_state_permissions(
+                state_dir=state_dir,
+                key_path=key_path,
+                allowlist_path=allowlist_path,
+            )
+        except PrivateStateError as exc:
+            raise TransportError(
+                f"state permission repair failed: {exc}"
+            ) from exc
 
 
 def turn_timeout_from_env(default: float = DEFAULT_TURN_TIMEOUT) -> float:
