@@ -63,7 +63,8 @@ optional_env:
       Root directory served by the blobsd sidecar. Setting it enables managed
       blobsd install/supervision on Linux and macOS (fail-closed on Windows).
       Note: iroh_serve_files only reads this folder, but the managed-files
-      feature can also create, overwrite, and delete files under it.
+      feature can also create, overwrite, and delete files under it. Multiple
+      profiles may share it while keeping separate state.
     prompt: Served root directory (or empty to disable file delivery)
     password: false
   - name: HERMES_IROH_BLOBSD_SOCKET
